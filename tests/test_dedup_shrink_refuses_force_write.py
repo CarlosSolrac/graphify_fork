@@ -291,3 +291,92 @@ def test_a_collision_rename_does_not_hide_a_real_merge(tmp_path):
     ]
     G = build([{"nodes": nodes, "edges": [], "hyperedges": []}], root=str(tmp_path))
     assert G.graph.get("_dedup_collapsed") == 1
+
+
+def test_a_rename_that_folds_into_an_existing_own_id_still_counts(tmp_path):
+    """`x` in a/x.md is renamed onto `a_x`, an id the same file already holds,
+    and `x` in b/x.md onto `b_x`, so two distinct ids merge with no remap
+    entry. Both losses must count."""
+    from graphify.build import build
+
+    def _doc(nid, label, source_file, loc):
+        return {"id": nid, "label": label, "file_type": "document",
+                "source_file": source_file, "source_location": loc, "_origin": "semantic"}
+
+    nodes = [
+        _doc("x", "X page A", "a/x.md", "L1"),
+        _doc("a_x", "A X own", "a/x.md", "L2"),
+        _doc("x", "X page B", "b/x.md", "L1"),
+        _doc("b_x", "B X own", "b/x.md", "L2"),
+    ]
+    G = build([{"nodes": nodes, "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert G.graph.get("_dedup_collapsed") == 2
+
+
+def _fold_docs(extra=()):
+    def _doc(nid, label, source_file, loc):
+        return {"id": nid, "label": label, "file_type": "document",
+                "source_file": source_file, "source_location": loc, "_origin": "semantic"}
+
+    return [
+        _doc("x", "X page A", "a/x.md", "L1"),
+        _doc("a_x", "A X own", "a/x.md", "L2"),
+        _doc("x", "X page B", "b/x.md", "L1"),
+        *(_doc(*e) for e in extra),
+    ]
+
+
+def test_a_one_sided_fold_still_counts(tmp_path):
+    """Only a/x.md holds its own page id: `x` folds into `a_x` while b/x.md's
+    `x` is renamed to `b_x`. The rename must not hide the fold."""
+    from graphify.build import build
+
+    G = build([{"nodes": _fold_docs(), "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert G.graph.get("_dedup_collapsed") == 1
+
+
+def test_an_unrelated_rename_does_not_hide_a_fold(tmp_path):
+    from graphify.build import build
+
+    extra = [("y", "Y c", "c/y.md", "L1"), ("y", "Y d", "d/y.md", "L1")]
+    G = build([{"nodes": _fold_docs(extra), "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert G.graph.get("_dedup_collapsed") == 1
+
+
+def test_importers_of_one_module_do_not_count_as_a_dedup_shrink(tmp_path):
+    """Swift `import Foundation` mints one module node per importing file
+    (source_file is the importer). They are one shared entity."""
+    from graphify.build import build
+
+    def _mod(file):
+        return {"id": "foundation", "label": "Foundation", "file_type": "code",
+                "type": "module", "source_file": file, "_origin": "ast"}
+
+    nodes = [_mod("sw/A.swift"), _mod("sw/B.swift"), _mod("sw/C.swift")]
+    G = build([{"nodes": nodes, "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert "_dedup_collapsed" not in G.graph
+
+
+def test_missing_and_empty_source_file_compress_together(tmp_path):
+    from graphify.build import build
+
+    nodes = [
+        {"id": "concept_alpha", "label": "Alpha", "file_type": "document"},
+        {"id": "concept_alpha", "label": "Alpha", "file_type": "document", "source_file": ""},
+    ]
+    G = build([{"nodes": nodes, "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert "_dedup_collapsed" not in G.graph
+
+
+def test_records_without_an_id_do_not_offset_a_real_merge(tmp_path):
+    """Dedup drops id-less records outright; they must not count as compression."""
+    from graphify.build import build
+
+    def _doc(nid, label, loc):
+        return {"id": nid, "label": label, "file_type": "document",
+                "source_file": "README.md", "source_location": loc, "_origin": "semantic"}
+
+    nodes = [_doc("readme_a", "Decisions", "L1"), _doc("readme_b", "Decisions", "L2"),
+             {"label": "no id", "source_file": "a.py"}, {"label": "no id 2", "source_file": "a.py"}]
+    G = build([{"nodes": nodes, "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert G.graph.get("_dedup_collapsed") == 3

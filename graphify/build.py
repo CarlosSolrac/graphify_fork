@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 import networkx as nx
@@ -2684,6 +2685,21 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     return G
 
 
+def _compression_key(node: dict) -> tuple:
+    """Key under which same-id records compress without losing an id (#5975).
+
+    A module or namespace node (`import Foundation`) is one shared entity that
+    every importing file mints, whatever its ``source_file``, mirroring
+    ``dedup._report_id_collision``. Any other record is the same entity only
+    within one file, so a collision between files stays countable.
+    """
+    from graphify.dedup import _SHARED_ID_TYPES
+
+    if node.get("type") in _SHARED_ID_TYPES:
+        return (node["id"], node.get("type"), node.get("label"))
+    return (node["id"], node.get("source_file") or "")
+
+
 def build(
     extractions: list[dict],
     *,
@@ -2746,6 +2762,10 @@ def build(
                     n["source_file"] = _norm_source_file(n["source_file"], _root)
                 if "definition_file" in n:
                     n["definition_file"] = _norm_source_file(n["definition_file"], _root)
+        _before_dedup = len(combined["nodes"])
+        _same_id_same_file = Counter(
+            _compression_key(n) for n in combined["nodes"] if isinstance(n, dict) and n.get("id")
+        )
         combined["nodes"], combined["edges"] = deduplicate_entities(
             combined["nodes"], combined["edges"], communities={},
             dedup_llm_backend=dedup_llm_backend, root=_root,
@@ -2755,12 +2775,15 @@ def build(
             protected_ids=protected_ids,
             remap_out=_dedup_remap,
         )
-        # Count merged-away ids, not records: several files emitting one id
-        # (the module node of a package they all import) compress to one
-        # record without losing a saved node, and must not arm the CLI's
-        # #3774 shrink check (Graphify-Labs/graphify#5975). Counting ids
-        # before minus after would let a collision rename cancel a real merge.
-        _dedup_collapsed = len(_dedup_remap)
+        # Records that dedup dropped, minus same-id compression: one file (or
+        # one external module, like the `woodaxe` node every dynamic importer
+        # emits) repeating an id compresses to one record without losing an id,
+        # and must not arm the CLI's #3774 shrink check
+        # (Graphify-Labs/graphify#5975). Groups are keyed by :func:`_compression_key`
+        # before dedup, so a collision rename or a rename folding into an id the
+        # file already holds, which have distinct ids, still count.
+        _compressed = sum(k - 1 for k in _same_id_same_file.values())
+        _dedup_collapsed = max(0, _before_dedup - len(combined["nodes"]) - _compressed)
     G = build_from_json(combined, directed=directed, root=_root, dedup=dedup)
     # The graph's pre_salt_id records are complete only if every AST chunk's are.
     _set_pre_salt_ids_marker(G.graph, all(vouches_for_pre_salt_ids(ext) for ext in extractions))
