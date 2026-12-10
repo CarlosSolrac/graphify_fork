@@ -1586,13 +1586,10 @@ def test_stub_user_partners_joins_the_users_of_a_stub_a_target_mentions(tmp_path
     edges = [
         _ref("a_swift_a", "int", "a.swift"),
         _ref("b_swift_b", "foo_bar", "b.swift"),
-        _ref("c_swift_c", "int", "c.swift"),
     ]
     written = {"d.swift": "func d(x: Int) {}\n"}
     # `Int` is named, `Foo` alone does not name `foo_bar`.
-    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == [
-        "a.swift", "c.swift",
-    ]
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == ["a.swift"]
     written = {"d.swift": "let FooBar = 1\n// foo.bar\n"}
     assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == ["b.swift"]
     written = {"d.swift": "let foo = 1\n"}
@@ -1624,6 +1621,17 @@ def test_stub_user_partners_matches_a_qualified_name_by_its_label(tmp_path: Path
     assert _stub_partners(tmp_path, nodes, edges, written={"d.swift": "Widget x;\n"}, targets=["d.swift"]) == []
 
 
+def test_stub_user_partners_needs_a_stub_with_one_user_outside_the_targets(tmp_path: Path) -> None:
+    written = {"d.swift": "func d(x: Int) {}\n"}
+    nodes = [_stub("int")]
+    # Two files hold the bare stub (a type no full build salts): nothing to join.
+    edges = [_ref("a_a", "int", "a.swift"), _ref("b_b", "int", "b.swift")]
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == []
+    # The only user is itself the changed file.
+    edges = [_ref("a_a", "int", "a.swift")]
+    assert _stub_partners(tmp_path, nodes, edges, written={"a.swift": "Int\n"}, targets=["a.swift"]) == []
+
+
 def test_stub_user_partners_skips_what_cannot_be_a_partner(tmp_path: Path) -> None:
     written = {"d.swift": "func d(x: Int) {}\n"}
     edges = [_ref("a_swift_a", "int", "a.swift")]
@@ -1643,16 +1651,13 @@ def test_stub_user_partners_skips_what_cannot_be_a_partner(tmp_path: Path) -> No
 
 
 def test_stub_user_partners_leaves_out_targets_and_files_that_are_not_scanned(tmp_path: Path) -> None:
-    written = {"d.swift": "func d(x: Int) {}\n", "f.swift": "x = 1\n"}
-    nodes = [_stub("int")]
-    edges = [
-        _ref("a_swift_a", "int", "a.swift"),
-        _ref("b_swift_b", "int", "b.swift"),
-        _ref("c_swift_c", "int", "c.swift"),
-        _ref("e_swift_e", "int", "e.swift"),
-        _ref("f_swift_f", "int", "f.swift"),
-    ]
+    written = {"d.swift": "Int Float Double Long Short Byte\n", "f.swift": "x = 1\n", "g.swift": "x = 1\n"}
+    owners = {"int": "a", "float": "b", "double": "c", "long": "e", "short": "f", "byte": "g"}
+    nodes = [_stub(name) for name in owners]
+    edges = [_ref(f"{owner}_swift_{owner}", name, f"{owner}.swift") for name, owner in owners.items()]
+    # a is a target, b is absent, c is excluded, e is not a code file, f has no
+    # identity; g is the one real partner.
     assert _stub_partners(
         tmp_path, nodes, edges, written=written, targets=["d.swift", "a.swift"],
         absent=("b.swift",), excluded=("c.swift",), unplaced=("f.swift",),
-    ) == []
+    ) == ["g.swift"]
