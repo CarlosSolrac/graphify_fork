@@ -172,7 +172,6 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_include_path,
     _fold_go_types_into_context,
     _merge_go_package_types,
-    _node_disambiguation_source_key,
     _package_entry_candidates,
     _parse_js_tree,
     _parse_python_tree,
@@ -552,7 +551,9 @@ def _python_context_paths(context_nodes, root) -> list[Path]:
     return found
 
 
-def _repoint_python_package_imports(paths, all_nodes, all_edges, root, context_nodes=None) -> None:
+def _repoint_python_package_imports(
+    paths, all_nodes, all_edges, root, context_nodes=None, context_stub_ids=None
+) -> None:
     """Repoint Python absolute-import edges to the real file node under a nested
     (e.g. ``src/``) package root (#2072).
 
@@ -572,39 +573,35 @@ def _repoint_python_package_imports(paths, all_nodes, all_edges, root, context_n
     `context_nodes` holds the unchanged corpus's read-only nodes, so the alias
     map matches a full build's. The shadow guard must see the ids a full build
     holds at this point, which are not yet salted: a full build salts colliding
-    file ids (`pkg.py` + `pkg.ts` -> `pkg_py_pkg`) only after this pass, while
-    the stored context ids already are. So the guard takes each context file's
-    unsalted file-node id (`pkg`), and in place of a stored id that is that file
-    id's salted form (`pkg_py_pkg`, or its hash-salted form, as
-    `_disambiguate_colliding_node_ids` mints them) it keeps only the unsalted
-    one; every other context id is guarded as stored. Context nodes are never
-    mutated; only edges in `all_edges` are repointed."""
+    ids (`pkg.py` + `pkg.ts` -> `pkg_py_pkg`) only after this pass, while the
+    stored context ids already are. So the guard takes each context node's
+    `pre_salt_id` (`pkg`), which `_disambiguate_colliding_node_ids` records on
+    every node it salts, and the id as stored for a node without one (an id
+    that merely looks salted, `def py_x` in `x.py` -> `x_py_x`, is its own),
+    plus each context file's unsalted file-node id. A sourceless stub an
+    unchanged file references (`def g(x: Config)` -> `config`) is in a full
+    build's nodes here too, but stored stubs are not context nodes, so their
+    bare ids arrive in `context_stub_ids`. Context nodes are never mutated; only
+    edges in `all_edges` are repointed."""
     try:
         root = Path(root).resolve()
     except OSError:
         root = Path(root)
     node_ids = {n.get("id") for n in all_nodes if isinstance(n, dict)}
-    context_by_file: dict[str, list[dict]] = {}
+    node_ids.update(context_stub_ids or ())
+    context_files: set[str] = set()
     for n in context_nodes or []:
+        node_ids.add(n.get("pre_salt_id", n.get("id")))
         if n.get("source_file"):
-            context_by_file.setdefault(n["source_file"], []).append(n)
-        else:
-            node_ids.add(n.get("id"))
-    for source_file, file_nodes in context_by_file.items():
+            context_files.add(n["source_file"])
+    for source_file in context_files:
         context_path = Path(source_file)
         if not context_path.is_absolute():
             context_path = root / context_path
         try:
-            file_id = _file_node_id(_resolve_cached(context_path).relative_to(root))
+            node_ids.add(_file_node_id(_resolve_cached(context_path).relative_to(root)))
         except (ValueError, OSError):
-            node_ids.update(n.get("id") for n in file_nodes)
             continue
-        # Same forms `_disambiguate_colliding_node_ids` mints for a colliding id.
-        source_key = _node_disambiguation_source_key(file_nodes[0], root)
-        salt = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:6]
-        salted = {_make_id(source_key, file_id), _make_id(source_key, file_id, salt)}
-        node_ids.add(file_id)
-        node_ids.update(n.get("id") for n in file_nodes if n.get("id") not in salted)
     alias_to_files: dict[str, set[str]] = {}
     for p in paths:
         if effective_suffix(p).lower() not in (".py", ".pyi"):
@@ -13180,6 +13177,7 @@ def extract(
     refresh_astro_cache: bool = False,
     refresh_paths: "Iterable[Path] | None" = None,
     resolution_context_stub_ids: "Iterable[str] | None" = None,
+    resolution_context_bare_stub_ids: "Iterable[str] | None" = None,
 ) -> dict:
     """Extract AST nodes and edges from a list of code files.
 
@@ -13214,8 +13212,9 @@ def extract(
             unchanged callee. JS/TS resolution may read unchanged modules for
             export facts, and the Python absolute-import passes read unchanged
             Python files for module and package aliases (an unchanged
-            `pkg/__init__.py` still receives `import pkg`). Context nodes are
-            never mutated or returned. Raw calls
+            `pkg/__init__.py` still receives `import pkg`); a context node's
+            `pre_salt_id` is the id they compare against, as in a full build.
+            Context nodes are never mutated or returned. Raw calls
             come only from `paths`, so emitted edges are owned by re-extracted files.
         resolution_context_edges: structural resolver edges from the same
             unchanged corpus (#2437). These map receiver types to their methods
@@ -13239,6 +13238,11 @@ def extract(
             two files reference, `a_swift_int` / `b_swift_int`). A stub of the
             same id from `paths` is salted too, as it would be had both files
             been extracted together.
+        resolution_context_bare_stub_ids: ids of sourceless stubs, stored
+            unsalted, that a file NOT being extracted this run references
+            (`def g(x: Config)` -> `config`). With `resolution_context_stub_ids`
+            they keep a Python package alias from shadowing a stub a full build
+            holds, as context nodes carry no sourceless stubs.
     """
     paths = [Path(p) for p in paths]
     _refresh = frozenset(os.path.abspath(p) for p in (refresh_paths or ()))
@@ -13708,6 +13712,7 @@ def extract(
                                       if _cpp_source_key(e.get("source_file", ""), root) not in refreshed],
             release_parse_memo=release_parse_memo,
             resolution_context_stub_ids=resolution_context_stub_ids,
+            resolution_context_bare_stub_ids=resolution_context_bare_stub_ids,
         )
     # Function / method / class def ids for the cross-file indirect_call callable
     # guard. Built from the `_callable` node marker AFTER the id-remap / disambiguation
@@ -14344,9 +14349,13 @@ def extract(
     # graph is identical regardless of scan root (#2072). The unchanged corpus
     # widens the alias map, so an incremental batch importing an unchanged
     # package (`import mod_b` -> `mod_b/__init__.py`) resolves as a full build.
+    # The unchanged files' stubs, salted or not, still block a shadowing alias.
     _repoint_python_package_imports(
         list(dict.fromkeys([*paths, *python_context_paths])), all_nodes, all_edges, root,
         context_nodes=resolution_context_nodes,
+        context_stub_ids={
+            *(resolution_context_stub_ids or ()), *(resolution_context_bare_stub_ids or ()),
+        },
     )
     _repoint_python_sibling_imports(paths, all_nodes, all_edges, root)
     _repoint_python_sys_path_imports(per_file, all_nodes, all_edges, root)
@@ -15535,11 +15544,15 @@ def extract(
         defined = {n.get("id") for n in resolution_context_nodes if n.get("source_file")}
         all_nodes[:] = [n for n in all_nodes if n.get("source_file") or n.get("id") not in defined]
 
+    from graphify.export import PRE_SALT_IDS_MARKER
     return {
         "nodes": all_nodes,
         "edges": all_edges,
         "input_tokens": 0,
         "output_tokens": 0,
+        # Every node whose id this run salted records its pre_salt_id
+        # (export.records_pre_salt_ids); build and merge carry the marker on.
+        "graph": {PRE_SALT_IDS_MARKER: True},
         # Surfaces failed/empty AST sources to the CLI so the incremental
         # manifest does not freeze them as processed (#2543). Callers that
         # only read nodes/edges ignore this key.

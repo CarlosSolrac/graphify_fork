@@ -54,6 +54,48 @@ def _is_ast_tier(item: dict) -> bool:
     return isinstance(loc, str) and bool(_AST_LOC_RE.match(loc))
 
 
+def vouches_for_pre_salt_ids(extraction: dict) -> bool:
+    """Whether every AST node of an extraction keeps its ``pre_salt_id`` record.
+
+    True when the extraction is marked (``export.records_pre_salt_ids`` on its
+    ``graph`` metadata) or holds no AST-tier node: only the AST pass salts ids,
+    so a semantic chunk has nothing to record.
+    """
+    from graphify.export import records_pre_salt_ids
+    return records_pre_salt_ids(extraction.get("graph")) or not any(
+        isinstance(n, dict) and _is_ast_tier(n) for n in extraction.get("nodes", [])
+    )
+
+
+def _set_pre_salt_ids_marker(graph_metadata: dict, holds: bool) -> None:
+    """Write the ``pre_salt_ids`` marker into graph-level metadata, or drop it."""
+    from graphify.export import PRE_SALT_IDS_MARKER
+    if holds:
+        graph_metadata[PRE_SALT_IDS_MARKER] = True
+    else:
+        graph_metadata.pop(PRE_SALT_IDS_MARKER, None)
+
+
+def _unvouched_stored_ids(stored_marked: bool, carried_nodes: list, fresh_chunks: list[dict]) -> set:
+    """Ids of carried stored AST nodes whose ``pre_salt_id`` records nothing vouches for.
+
+    Empty when the stored graph is marked. Otherwise every carried AST-tier
+    node, except a sourceless stub a fresh chunk re-emits: the merge takes that
+    stub's ``pre_salt_id`` from the fresh record.
+    """
+    if stored_marked:
+        return set()
+    fresh_stubs = {
+        n.get("id") for chunk in fresh_chunks for n in chunk.get("nodes", [])
+        if isinstance(n, dict) and not n.get("source_file") and _is_ast_tier(n)
+    }
+    return {
+        n.get("id") for n in carried_nodes
+        if isinstance(n, dict) and _is_ast_tier(n)
+        and (n.get("source_file") or n.get("id") not in fresh_stubs)
+    }
+
+
 def _backfill_origin(item: dict) -> None:
     """Stamp a loaded legacy item's tier via the _is_ast_tier shape fallback (#2334).
 
@@ -1817,6 +1859,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     dedup=False preserves distinct non-AST IDs rather than coalescing nodes by
         file and label. AST/semantic and document-file twin reconciliation
         remain enabled.
+    The graph carries the ``pre_salt_ids`` marker iff the extraction's ``graph``
+    metadata does.
     """
     _root = str(Path(root).resolve()) if root else None
     # NetworkX <= 3.1 serialised edges as "links"; remap to "edges" for compatibility.
@@ -1985,6 +2029,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 ]
 
     G: nx.Graph = nx.DiGraph() if directed else nx.Graph()
+    # The graph holds the extraction's nodes, so its pre_salt_id records are
+    # exactly as complete as the extraction's.
+    from graphify.export import records_pre_salt_ids
+    _set_pre_salt_ids_marker(G.graph, records_pre_salt_ids(extraction.get("graph")))
     for node in extraction.get("nodes", []):
         # Skip dict nodes with a missing or non-hashable id (e.g. a list emitted
         # by a buggy LLM extraction) so NetworkX add_node never raises
@@ -2660,6 +2708,9 @@ def build(
     sharing an ID use a deterministic survivor and retain missing attributes
     from duplicate records of the same source entity. Genuine cross-file ID
     collisions remain isolated and are reported.
+
+    The graph carries the ``pre_salt_ids`` marker iff every extraction vouches
+    for its AST nodes' ``pre_salt_id`` records (:func:`vouches_for_pre_salt_ids`).
     """
     from graphify.dedup import deduplicate_entities
     combined: dict = {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0}
@@ -2706,6 +2757,8 @@ def build(
         )
         _dedup_collapsed = _before_dedup - len(combined["nodes"])
     G = build_from_json(combined, directed=directed, root=_root, dedup=dedup)
+    # The graph's pre_salt_id records are complete only if every AST chunk's are.
+    _set_pre_salt_ids_marker(G.graph, all(vouches_for_pre_salt_ids(ext) for ext in extractions))
     # CLI reads this to tell a dedup shrink from a file deletion (#3774).
     # Popped before to_json so it is not stored in graph.json.
     if _dedup_collapsed:
@@ -2828,10 +2881,11 @@ def _read_existing_graph_json(graph_path: Path) -> "dict | None":
         ) from exc
 
 
-def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | None":
-    """Load (nodes, edges, hyperedges, directed) from an existing graph.json for
-    an incremental merge, accepting both the ``links`` and ``edges`` spellings
-    and either hyperedge persistence slot (top-level or ``graph.hyperedges``).
+def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool, bool] | None":
+    """Load (nodes, edges, hyperedges, directed, pre_salt_ids marked) from an
+    existing graph.json for an incremental merge, accepting both the ``links``
+    and ``edges`` spellings and either hyperedge persistence slot (top-level or
+    ``graph.hyperedges``).
 
     Reads the JSON directly instead of going through node_link_graph().
     The latter rebuilds an undirected nx.Graph and then enumerating
@@ -2880,11 +2934,13 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     for item in nodes + edges:
         if isinstance(item, dict):
             _backfill_origin(item)
+    from graphify.export import records_pre_salt_ids
     return (
         nodes,
         edges,
         hyperedges,
         bool(data.get("directed", False)),
+        records_pre_salt_ids(data.get("graph")),
     )
 
 
@@ -2997,8 +3053,12 @@ def merge_raw_extraction(
     Survivors are PREPENDED to ``new``'s lists (existing-first), so the caller's
     ``dedupe_nodes`` last-writer-wins keeps fresh attributes for re-extracted
     nodes while ``dedupe_edges`` first-wins never resurrects a replaced edge
-    (replaced sources' edges were already dropped above). Token counters and
-    every other key of ``new`` are left untouched. Returns ``new``, mutated in
+    (replaced sources' edges were already dropped above). ``new``'s ``graph``
+    metadata keeps the ``pre_salt_ids`` marker only when ``new`` vouches for its
+    records (:func:`vouches_for_pre_salt_ids`) and the existing graph is marked
+    or carries no AST node but a stub ``new`` re-emits; it gains the marker when
+    both hold. Token counters and every other key of ``new`` are left
+    untouched. Returns ``new``, mutated in
     place. Raises RuntimeError (via :func:`_load_existing_graph`) when the
     existing graph is present but unparseable — the caller must refuse to
     overwrite it. No-op when ``graph_path`` does not exist.
@@ -3007,7 +3067,8 @@ def merge_raw_extraction(
     loaded = _load_existing_graph(graph_path)
     if loaded is None:
         return new
-    existing_nodes, existing_edges, existing_hyperedges, _ = loaded
+    existing_nodes, existing_edges, existing_hyperedges, _, stored_marked = loaded
+    fresh_holds = vouches_for_pre_salt_ids(new)
 
     _eff_root = (
         str(Path(root).resolve()) if root is not None
@@ -3097,7 +3158,15 @@ def merge_raw_extraction(
             if prior_count > 1 and fresh_count < prior_count:
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
-    new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
+    carried_nodes = [n for n in existing_nodes if not _dropped(n)]
+    # Marked iff the fresh records and every carried stored one hold. A carried
+    # stub the fresh chunk re-emits counts as fresh: the caller's dedupe_nodes
+    # keeps the last record of an id, which is the fresh one.
+    holds = fresh_holds and not _unvouched_stored_ids(stored_marked, carried_nodes, [new])
+    graph_metadata = new.setdefault("graph", {}) if holds else new.get("graph")
+    if isinstance(graph_metadata, dict):
+        _set_pre_salt_ids_marker(graph_metadata, holds)
+    new["nodes"] = carried_nodes + list(new.get("nodes", []))
     new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
     carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
     if carried_hyper or new.get("hyperedges"):
@@ -3140,6 +3209,9 @@ def build_merge(
     graph undirected (#2342). Falls back to False when there is no existing
     graph to inherit from. An explicit True/False always overrides the on-disk
     flag.
+    The result carries the ``pre_salt_ids`` marker iff every new chunk vouches
+    for its records (:func:`vouches_for_pre_salt_ids`) and the existing graph is
+    marked or leaves no AST node in the result but a stub a new chunk re-emits.
     """
     # Iterated more than once below (source sets, the hyperedge carry, the
     # build itself), so a one-shot iterator must be materialised first.
@@ -3147,7 +3219,7 @@ def build_merge(
     graph_path = Path(graph_path if graph_path is not None else _default_graph_json())
     _loaded = _load_existing_graph(graph_path)
     if _loaded is not None:
-        existing_nodes, existing_edges, existing_hyperedges, existing_directed = _loaded
+        existing_nodes, existing_edges, existing_hyperedges, existing_directed, stored_marked = _loaded
         had_graph = True
     else:
         existing_nodes = []
@@ -3155,6 +3227,7 @@ def build_merge(
         existing_hyperedges = []
         existing_directed = False
         had_graph = False
+        stored_marked = True
     if directed is None:
         directed = existing_directed if had_graph else False
 
@@ -3378,6 +3451,34 @@ def build_merge(
         # Other deleted records and edges stay until the normal prune below:
         # it needs their connectivity to identify newly orphaned import stubs.
 
+    # A sourceless stub has no source_file to be replaced by, so a stub the AST
+    # pass re-emitted meets its stored record in entity dedup, which keeps one
+    # record whole and gap-fills nothing between sourceless ones (#1178). Only
+    # the AST pass records pre_salt_id, on the ids it salts: its fresh record
+    # decides it, so a graph written after this run neither lacks it on a stub
+    # the pass salted nor keeps a stale one. Every other attribute is untouched.
+    fresh_pre_salt: dict[str, str | None] = {}
+    for chunk in new_chunks:
+        for n in chunk.get("nodes", []):
+            nid = n.get("id") if isinstance(n, dict) else None
+            if isinstance(nid, str) and not n.get("source_file") and _is_ast_tier(n):
+                fresh_pre_salt[nid] = fresh_pre_salt.get(nid) or n.get("pre_salt_id")
+    if fresh_pre_salt:
+        def _with_fresh_pre_salt(n: dict) -> dict:
+            nid = n.get("id")
+            if n.get("source_file") or not isinstance(nid, str) or nid not in fresh_pre_salt:
+                return n
+            n = {k: v for k, v in n.items() if k != "pre_salt_id"}
+            if fresh_pre_salt[nid] is not None:
+                n["pre_salt_id"] = fresh_pre_salt[nid]
+            return n
+        existing_nodes = [
+            _with_fresh_pre_salt(n) if isinstance(n, dict) else n for n in existing_nodes
+        ]
+    # Stored AST nodes whose records nothing vouches for; the marker holds only
+    # if none of them is left after the prune and orphan sweep below.
+    _unvouched = _unvouched_stored_ids(stored_marked, existing_nodes, new_chunks)
+
     base = (
         [{"nodes": existing_nodes, "edges": existing_edges, "hyperedges": carried_hyperedges}]
         if had_graph else []
@@ -3568,6 +3669,14 @@ def build_merge(
                 f"no edges by re-extraction.",
                 file=sys.stderr,
             )
+
+    # Replaces build()'s verdict, which read the stored base as one more
+    # extraction: what the merge kept of it is judged by _unvouched instead.
+    _set_pre_salt_ids_marker(
+        G.graph,
+        all(vouches_for_pre_salt_ids(chunk) for chunk in new_chunks)
+        and not any(nid in G for nid in _unvouched),
+    )
 
     # Safety check: refuse to SILENTLY drop nodes (#479, reworked in #2497).
     # The old count comparison ran against the post-replace `existing_nodes`,

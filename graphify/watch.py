@@ -244,25 +244,35 @@ def _salted_stub_holders(
     stored_nodes: list[dict],
     stored_edges: list[dict],
     identity: "Callable[[str], str | None]",
-    root: Path,
 ) -> "dict[str, set[str]]":
-    """Bare id -> the files that hold a path-salted sourceless stub of it.
+    """Bare id -> the files that hold a path-salted sourceless stub of it."""
+    holders: dict[str, set[str]] = {}
+    for bare, source in _salted_stubs(stored_nodes, stored_edges, identity).values():
+        holders.setdefault(bare, set()).add(source)
+    return holders
+
+
+def _salted_stubs(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+) -> "dict[str, tuple[str, str]]":
+    """Stored id of each path-salted sourceless stub -> (its bare id, its file).
 
     A type no file defines (Swift ``Int``, Scala ``String``) is a sourceless
     stub. When two files of one batch reference it, extract() salts a copy per
-    file: ``a_swift_int``, ``b_swift_int``. The stored stub has no
-    ``source_file`` (and its ``origin_file`` hint is not persisted), so its
-    owner is read from its edges: a salted copy is referenced from one file
-    only, its id starts with that file's ``make_id(<path>)`` prefix, and the
-    rest of the id is the id of its label. The label check keeps out a bare
-    stub whose own name merely starts like the path (a type ``A_Swift_Int``
-    in ``A.swift``). Anything else is not a salted stub and is left out.
+    file: ``a_swift_int``, ``b_swift_int``, each recording the bare ``int`` in
+    its ``pre_salt_id``. The stored stub has no ``source_file`` (and its
+    ``origin_file`` hint is not persisted), so its file is read from its edges:
+    a salted copy is referenced from that one file only. A stub without a
+    ``pre_salt_id`` is bare, whatever its id looks like (a type
+    ``A_Swift_Int`` in ``A.swift``); a salted one no single file with an
+    identity references is left out.
     """
-    from graphify.ids import make_id
-
     stubs = {
-        node["id"]: node.get("label") for node in stored_nodes
+        node["id"]: node["pre_salt_id"] for node in stored_nodes
         if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
+        and node.get("pre_salt_id")
     }
     if not stubs:
         return {}
@@ -275,41 +285,20 @@ def _salted_stub_holders(
             if isinstance(end, str) and end in stubs:
                 referrers.setdefault(end, set()).add(source_file)
 
-    owners: dict[str, "tuple[str, str] | None"] = {}
-    holders: dict[str, set[str]] = {}
+    salted: dict[str, tuple[str, str]] = {}
     for nid, files in referrers.items():
         if len(files) != 1:
             continue
-        raw = next(iter(files))
-        if raw not in owners:
-            owner = None
-            source = identity(raw)
-            if source:
-                try:
-                    rel = Path(os.path.abspath(source)).relative_to(root)
-                except ValueError:
-                    rel = None
-                if rel is not None:
-                    owner = (source, make_id(rel.as_posix()) + "_")
-            owners[raw] = owner
-        owner = owners[raw]
-        if owner is None:
-            continue
-        source, prefix = owner
-        if not nid.startswith(prefix) or len(nid) == len(prefix):
-            continue
-        bare = nid[len(prefix):]
-        label = stubs[nid]
-        if isinstance(label, str) and make_id(label) == bare:
-            holders.setdefault(bare, set()).add(source)
-    return holders
+        source = identity(next(iter(files)))
+        if source:
+            salted[nid] = (stubs[nid], source)
+    return salted
 
 
 def _context_salted_stub_ids(
     stored_nodes: list[dict],
     stored_edges: list[dict],
     identity: "Callable[[str], str | None]",
-    root: Path,
     live: "set[str | None]",
 ) -> "set[str]":
     """Bare stub ids a live file outside this run's batch already holds salted.
@@ -318,8 +307,45 @@ def _context_salted_stub_ids(
     as a full build would: the collision is with a file the batch does not
     contain. ``live`` holds the identities of the unchanged, still-scanned files.
     """
-    holders = _salted_stub_holders(stored_nodes, stored_edges, identity, root)
+    holders = _salted_stub_holders(stored_nodes, stored_edges, identity)
     return {bare for bare, files in holders.items() if files & live}
+
+
+def _context_bare_stub_ids(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    live: "set[str | None]",
+) -> "set[str]":
+    """Stored unsalted sourceless node ids a live file outside this run's batch references.
+
+    A full build holds such a stub (``def g(x: Config)`` -> ``config``) when it
+    repoints Python package imports, so the alias must not shadow it; context
+    nodes carry no sourceless stubs. Like ``_salted_stub_holders``, the owner is
+    read from the edges. Import edges do not count: their targets (``os``) are
+    not nodes until the build materializes dangling imports. A stub referenced
+    only from re-extracted files is left out; their fresh extraction re-creates
+    it if still referenced. Path-salted stubs (``other_py_config``, carrying a
+    ``pre_salt_id``) are left out too: a full build salts them only after the
+    repoint, and ``_context_salted_stub_ids`` supplies their bare id.
+    """
+    stubs = {
+        node["id"] for node in stored_nodes
+        if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
+        and not node.get("pre_salt_id")
+    }
+    referenced: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") in ("imports", "imports_from"):
+            continue
+        source_file = edge.get("source_file")
+        if not source_file or identity(source_file) not in live:
+            continue
+        referenced.update(
+            end for end in (edge.get("source"), edge.get("target"))
+            if isinstance(end, str) and end in stubs
+        )
+    return referenced
 
 
 def _id_collision_partners(
@@ -402,7 +428,7 @@ def _id_collision_partners(
     if stored_edges:
         changed = set(group)
         for bare, files in sorted(
-            _salted_stub_holders(stored_nodes, stored_edges, identity, root).items()
+            _salted_stub_holders(stored_nodes, stored_edges, identity).items()
         ):
             if not files & changed:
                 continue
@@ -1870,6 +1896,10 @@ def _reconcile_existing_graph(
     .gitignore-driven rules, honored only on a full rebuild (an explicit
     ``graphify update``) so the incremental/hook path keeps preserving a
     deliberately-graphed .gitignore'd tree (#1795).
+
+    The merged result carries the ``pre_salt_ids`` marker iff ``result``
+    vouches for its records and the existing graph is marked or no stored AST
+    node is preserved.
     """
     existing_graph_data: dict = {}
     if not existing_graph.exists():
@@ -2322,12 +2352,20 @@ def _reconcile_existing_graph(
             if node["id"] not in new_ast_ids or _is_ast_tier(node)
         ]
 
+        # Marked iff the fresh records hold and so do the preserved stored ones.
+        from graphify.build import _unvouched_stored_ids, vouches_for_pre_salt_ids
+        from graphify.export import PRE_SALT_IDS_MARKER, records_pre_salt_ids
+        records_hold = vouches_for_pre_salt_ids(result) and not _unvouched_stored_ids(
+            records_pre_salt_ids(existing.get("graph")), preserved_nodes, [result]
+        )
+
         return {
             "nodes": merged_nodes,
             "edges": merged_edges,
             "hyperedges": merged_hyperedges,
             "input_tokens": 0,
             "output_tokens": 0,
+            **({"graph": {PRE_SALT_IDS_MARKER: True}} if records_hold else {}),
         }, existing_graph_data
     except Exception as exc:
         # Post-load reconciliation failure: fall back to the fresh extraction
@@ -3332,7 +3370,7 @@ def _rebuild_code_inner(
         from graphify.cluster import cluster, remap_communities_to_previous, score_all
         from graphify.analyze import god_nodes, surprising_connections, suggest_questions
         from graphify.report import generate
-        from graphify.export import to_json
+        from graphify.export import records_pre_salt_ids, to_json
         from graphify.security import check_graph_file_size_cap
 
         # Re-apply the excludes the initial extract recorded, so an update/watch/
@@ -3576,6 +3614,28 @@ def _rebuild_code_inner(
             for root in (project_root, watch_root):
                 deleted_paths.add(_nsf(str(path), str(root)) or str(path))
 
+        # An incremental run guards Python package aliases with the pre-salt
+        # ids of unchanged files' stored nodes. A graph written before they
+        # were recorded cannot tell a salted id from an unsalted one, so it is
+        # rebuilt in full once. The parse is reused for the resolution context.
+        stored_graph: dict | None = None
+        if changed_paths is not None and existing_graph.exists():
+            try:
+                check_graph_file_size_cap(existing_graph)
+                parsed = json.loads(existing_graph.read_text(encoding="utf-8"))
+            except Exception:
+                # Unreadable/oversized: no context below, and reconcile fails
+                # closed on it.
+                parsed = None
+            stored_graph = parsed if isinstance(parsed, dict) else None
+            if stored_graph is not None and not records_pre_salt_ids(stored_graph.get("graph")):
+                print(
+                    "[graphify watch] graph.json predates pre-salt id records; "
+                    "rebuilding the full code graph."
+                )
+                changed_paths = None
+                stored_graph = None
+
         if changed_paths is not None:
             code_set = {Path(os.path.abspath(p)) for p in code_files}
             # #1915: semantic-backed docs are never AST-quick-scanned; their
@@ -3677,14 +3737,16 @@ def _rebuild_code_inner(
         # Sourceless stub ids an unchanged file holds salted with its path: a
         # re-extracted file referencing the same type salts its copy as well.
         resolution_context_stub_ids: set[str] = set()
+        # Sourceless stub ids an unchanged file references unsalted: a Python
+        # package alias must not shadow them, as in a full build.
+        resolution_context_bare_stub_ids: set[str] = set()
         # Unchanged files re-extracted only because a neighbour changed. Their
         # AST cache entry replays how their imports resolved before the change,
         # so they are parsed again rather than served from it.
         neighbour_partners: list[Path] = []
-        if changed_paths is not None and existing_graph.exists():
+        if changed_paths is not None and stored_graph is not None:
             try:
-                check_graph_file_size_cap(existing_graph)
-                ctx_graph = json.loads(existing_graph.read_text(encoding="utf-8"))
+                ctx_graph = stored_graph
                 ctx_paths = _StoredSourcePaths(
                     ctx_graph,
                     out=out,
@@ -3731,7 +3793,12 @@ def _rebuild_code_inner(
                     ctx_graph.get("nodes", []),
                     ctx_graph.get("links", ctx_graph.get("edges", [])),
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
-                    Path(watch_root).resolve(),
+                    ctx_live,
+                )
+                resolution_context_bare_stub_ids = _context_bare_stub_ids(
+                    ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root),
                     ctx_live,
                 )
                 for node in ctx_graph.get("nodes", []):
@@ -3768,7 +3835,7 @@ def _rebuild_code_inner(
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields",
-                        "_go_package_path",
+                        "_go_package_path", "pre_salt_id",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
@@ -3882,6 +3949,7 @@ def _rebuild_code_inner(
                 resolution_context_nodes = []
                 resolution_context_edges = []
                 resolution_context_stub_ids = set()
+                resolution_context_bare_stub_ids = set()
 
         commit = _git_head(cwd=watch_root)
         result = extract(
@@ -3890,6 +3958,7 @@ def _rebuild_code_inner(
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
             resolution_context_stub_ids=resolution_context_stub_ids or None,
+            resolution_context_bare_stub_ids=resolution_context_bare_stub_ids or None,
             refresh_paths=neighbour_partners or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],

@@ -90,6 +90,14 @@ pruning, recovery of manifest entries with missing output, and AST resolution
 context. Unchanged runs skip building resolver context. Removals and exclusions
 can still schedule AST work to reconcile surviving declarations and IDs.
 
+A node whose ID is salted apart from a colliding one records its previous ID in
+`pre_salt_id`; an unsalted node has none. Passes that run before salting, such
+as the Python package-import repoint, read it from unchanged files' stored
+nodes instead of their salted IDs. The `pre_salt_ids` flag in `graph.json`'s
+graph metadata says every AST node was written with these records. Without it,
+an incremental `update` or `extract` that has code to re-extract rebuilds the
+code graph in full once.
+
 When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other
 languages require a unique compatible file candidate before remapping.
