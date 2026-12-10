@@ -923,8 +923,7 @@ def _stub_user_partners(
     """Unchanged files holding a bare sourceless stub that a target may now reference too.
 
     A type no file defines (Swift ``Int``, a Python annotation ``Config``) is
-    one bare stub (``int``) while a single file references it (a stub several
-    files hold is never salted, or already per file). A full build
+    one bare stub (``int``) while a single file references it. A full build
     salts a copy per file (``a_swift_int``, ``b_swift_int``) as soon as two files
     of the batch reference it, so a target that starts referencing the type
     must be re-extracted together with the unchanged file that holds the bare
@@ -956,12 +955,12 @@ def _stub_user_partners(
         for end in (edge.get("source"), edge.get("target")):
             if isinstance(end, str) and end in stubs:
                 users.setdefault(end, set()).add(owner)
-    # Only a stub one file holds can become salted when a second file joins it.
-    # Several users mean the type is never salted (a superclass nothing
-    # defines) or its copies are already per file; a target that is the sole
-    # user needs no partner either.
+    # A target that is the stub's only user needs no partner. Stubs several
+    # files hold are kept: a hinted reference to a never-salted type (a Swift
+    # superclass `Base` held bare by two files) still gets a salted copy in a
+    # full build, which no user count can tell in advance.
     have = {key for p in targets if (key := identity(str(p)))}
-    users = {stub: owners for stub, owners in users.items() if len(owners) == 1 and not owners & have}
+    users = {stub: owners - have for stub, owners in users.items() if owners - have}
     if not users:
         return []
 

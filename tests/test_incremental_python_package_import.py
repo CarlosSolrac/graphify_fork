@@ -1513,6 +1513,14 @@ _STUB_PARTNER_CASES = {
         {"b.cpp": "void b(ns::Widget x) { }\n"},
         [],
     ),
+    "swift-superclass-stub-gains-a-typed-user": (
+        {
+            "a.swift": "class A: Base {}\n",
+            "b.swift": "class B: Base {}\n",
+        },
+        {"c.swift": "func c(x: Base) -> Base { return x }\n"},
+        [],
+    ),
     "python-second-user-added": (
         {"a.py": "def f(x: Config):\n    return x\n"},
         {"b.py": "def g(x: Config):\n    return x\n"},
@@ -1621,15 +1629,21 @@ def test_stub_user_partners_matches_a_qualified_name_by_its_label(tmp_path: Path
     assert _stub_partners(tmp_path, nodes, edges, written={"d.swift": "Widget x;\n"}, targets=["d.swift"]) == []
 
 
-def test_stub_user_partners_needs_a_stub_with_one_user_outside_the_targets(tmp_path: Path) -> None:
+def test_stub_user_partners_joins_every_user_outside_the_targets(tmp_path: Path) -> None:
     written = {"d.swift": "func d(x: Int) {}\n"}
     nodes = [_stub("int")]
-    # Two files hold the bare stub (a type no full build salts): nothing to join.
+    # Two files hold the bare stub (a superclass `Base`): a full build still
+    # salts a hinted reference to it, so both are joined.
     edges = [_ref("a_a", "int", "a.swift"), _ref("b_b", "int", "b.swift")]
-    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == []
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == [
+        "a.swift", "b.swift",
+    ]
     # The only user is itself the changed file.
     edges = [_ref("a_a", "int", "a.swift")]
     assert _stub_partners(tmp_path, nodes, edges, written={"a.swift": "Int\n"}, targets=["a.swift"]) == []
+    # A document holds the stub too: the code user is still joined.
+    edges = [_ref("a_a", "int", "a.swift"), {**_ref("readme", "int", "README.md"), "_origin": "semantic"}]
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == ["a.swift"]
 
 
 def test_stub_user_partners_skips_what_cannot_be_a_partner(tmp_path: Path) -> None:
