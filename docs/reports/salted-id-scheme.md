@@ -17,7 +17,7 @@ run of non-word characters with `_`, collapses `_+` and strips `_` at the ends
 (`ids.py:60-61`, applied at `ids.py:112-114`). So a salted id is an ordinary string in the same alphabet, and an
 ordinary declaration can have exactly that string.
 
-Two inputs that make the same id **[run]**:
+Inputs that make the same id **[run]**:
 
 | input | id |
 |-------|----|
@@ -60,8 +60,11 @@ collapse alike (#1522, `resolution.py:1317-1321`) fixes one pair, not the namesp
 Salted id = `make_id(source_key) + "~" + old_id`, for example `a_swift~int`, keeping today's
 sha1 tail for paths that collapse alike (#1522). `~` is outside `\w`, so `make_id` can never
 emit it, and `old_id` is already normalized, so splitting at the **last** `~` is unambiguous.
-`normalize_id` of such an id gives today's salted string (`a_swift_int`), so every stem-prefix
-site in `build.py` sees what it sees now.
+`normalize_id` of such an id gives the stem-then-old-id string (`a_swift_int`), so the
+normalized-id sites in `build.py` still see a familiar spelling. This is not exact for #1522
+hashed ids (`key_hash~old` normalizes to `key_hash_old`, today `key_old_hash`), and
+`dedup.py:343,613,740,874` test the raw id against `stem + "_"`, which an extensionless file
+such as `makefile~build` would fail (reviewer, string-level only).
 
 I first drafted this with `normalize_id` taught to pass `~` ids through, and with the raw path
 as the prefix. The Fable review argued that neither is needed or good. What I confirmed myself
@@ -94,12 +97,23 @@ Changes:
   `remap`/edge/raw-call rewrites are unchanged, since they key on old ids and paths.
   `_make_id`/`make_id` are unchanged.
 - The two `norm_to_id` builders in `build.py`: the "ordinary wins" rule above.
-- `graphify/semantic_cleanup.py:41`: `_SEMANTIC_ID_RE = ^[\w.:-]+$` rejects `~` **[code]**.
-  Without admitting `~`, `merge-chunks` skips any chunk carrying a salted id (reviewer:
-  `cli.py:6583-6600`).
+- `graphify/semantic_cleanup.py:41`: `_SEMANTIC_ID_RE = ^[\w.:-]+$` rejects `~` **[code]**, so
+  `merge-chunks` skips any chunk that carries a salted id (reviewer: `cli.py:6583-6600`). Whether
+  a chunk ever does is unshown: subagents mint word-character ids and prompts carry no AST ids.
+  Treat admitting `~` as optional on an untrusted-input gate; if adopted, keep a leading `~`
+  rejected.
 - `graphify/watch.py:413-419` (`_id_collision_partners`) finds salted nodes by
   `nid.startswith(make_id(rel) + "_")` **[code]**; a `~` id does not match, so incremental
   runs would stop pulling collision partners. It must read `pre_salt_id` instead.
+- `graphify/extractors/resolution.py:5183-5184` (`_fold_go_types_into_context`) strips the salt
+  with the same `make_id(path) + "_"` prefix **[code]**. The reviewer simulated the `~` salt
+  and an incremental Go update diverged from the full build (bare `svc_server` instead of
+  `a_svc_types_go~svc_server`); fix: read `pre_salt_id`. This is the same pattern as
+  `watch.py:413-419`; grep for `make_id(` followed by `+ "_"` to find any more.
+- Salted-vs-salted ties: `a_c~c_foo` (from `a.c`) and `a_c_c~foo` (from `a/c.c`) both
+  normalize to `a_c_c_foo` **[run]**, and the `norm_to_id` builders iterate a set, so "salted
+  fills gaps" needs a tie clause (no gap-fill when the key is ambiguous, or a sorted pick).
+  Today those two are one id, a salted-vs-salted collision section 1 does not mention.
 - `graphify/dedup.py:726-742` (`_extension_qualified_id`) is a second in-alphabet salt
   (`x_html_...`); TypeScript (`engine.py:7330`) and `DeclIdRegistry` are others. So
   "collision-free" holds only for the `resolution.py` salt unless those move too.
@@ -110,9 +124,13 @@ marker value `2` reads as unmarked to old code, and the new code treats an old `
 unmarked; the fallbacks fire (`cli.py:5316-5320`, `watch.py:3739`). Cost of mixing versions:
 an old client reads a new graph as unmarked and rewrites it in the old form, and a new client
 then rebuilds again, so a mixed-version team alternates full rebuilds. Writers hardcode `True`
-at `extract.py:15555`, `cli.py:5896`, `watch.py:2470`, `build.py:75`, and 14 skill runbooks
-write `{'pre_salt_ids': vouches_for_pre_salt_ids(ast)}` (e.g. `graphify/skill-codex.md:474`,
-pinned by `tests/test_skill_pre_salt_ids.py`), so `vouches_for_pre_salt_ids` must return the
+at `extract.py:15555`, `cli.py:5896`, `watch.py:2470`, `build.py:75`, and 15 skill runbooks
+write `{'pre_salt_ids': vouches_for_pre_salt_ids(ast)}` (count per the reviewer, e.g.
+`graphify/skill-codex.md:474`, pinned by `tests/test_skill_pre_salt_ids.py`). The 15
+`references/update.md` runbooks hardcode `merged_out['graph'] = {PRE_SALT_IDS_MARKER: True}`
+(e.g. `graphify/skills/claude/references/update.md:157-158` **[code]**), and the skill `--update`
+runbook has no full re-extract fallback (reviewer), so on an old-form graph it would produce a
+mixed-form, unmarked graph; the fallbacks fire only at `cli.py:5316-5320` and `watch.py:3739`, so `vouches_for_pre_salt_ids` must return the
 scheme number or every skill run is followed by a rebuild (those line cites are the
 reviewer's). Merge drivers already drop the marker (plan decision). `_AST_CACHE_SCHEMA` can
 stay: the per-file cache is written before salting (plan decision).
@@ -123,12 +141,13 @@ Effects:
   frontmatter (`graphify/ingest.py:367-369`, `cli.py:2687`). `reflect` drops saved nodes the
   graph does not know (`graphify/reflect.py:391-394`), so outcomes recorded against an old
   salted id stop counting after the rebuild **[code]**. `querylog` records no ids
-  (`querylog.py:43-64`).
+  (`querylog.py:43-64`). The `.graphify_learning.json` sidecar is keyed by node id
+  (`reflect.py:46,616`, reviewer) and goes stale the same way.
 - Exports: `graph.json` and Cypher write ids as strings (`export.py:813`, escaped by
   `_cypher_escape`). `to_html` embeds data through `json.dumps` (`exporters/html.py:833`).
   Obsidian filenames come from labels, falling back to the id only for an empty label
   (`export.py:1026`). GraphML: `~` is legal XML; whether a stricter GraphML reader accepts it
-  is **[unverified]** (`ref:stylesheet:` ids already carry `:`).
+  is **[unverified]**.
 - MCP tools: `get_node` prints `ID: <id>` (`serve.py:3730`); lookups accept `label`, `node_id`
   or `id` (`serve.py:263`); `_find_node` matches ids (`serve.py:2540`, id tier near
   `serve.py:2481`). A typed `~` id still matches exactly (reviewer ran it). An old salted id
@@ -166,9 +185,9 @@ every id in the batch and in the stored context (`context_nodes`, `context_stub_
 
 ## 3. Comparison
 
-| | A marker + raw path | B marker + digest | C probing |
+| | A marker + stem | B marker + digest | C probing |
 |---|---|---|---|
-| Collision-free by construction | yes, for this salt | yes (among salted ids: probabilistic) | no, per run |
+| Cannot collide with an ordinary id | yes, for this salt | yes (among salted ids: probabilistic) | no, per run |
 | Touches `normalize_id` contract | no | no | no |
 | One full rebuild per stored graph | yes | yes | no |
 | Ids readable | yes | no | yes |
