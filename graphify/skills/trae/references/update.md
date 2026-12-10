@@ -104,6 +104,7 @@ import json
 from pathlib import Path
 from graphify.build import build_merge
 from graphify.detect import save_manifest
+from graphify.export import PRE_SALT_IDS_MARKER, records_pre_salt_ids
 
 # Load new extraction and incremental state
 new_extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding=\"utf-8\"))
@@ -151,6 +152,10 @@ merged_out = {
     'input_tokens': new_extraction.get('input_tokens', 0),
     'output_tokens': new_extraction.get('output_tokens', 0),
 }
+# build_merge marks G only when every pre_salt_id record it holds is complete.
+# Step 4 rebuilds graph.json from this file, so the mark travels with it.
+if records_pre_salt_ids(G.graph):
+    merged_out['graph'] = {PRE_SALT_IDS_MARKER: True}
 Path('graphify-out/.graphify_extract.json').write_text(json.dumps(merged_out, ensure_ascii=False), encoding=\"utf-8\")
 print(f'[graphify update] Merged extraction written ({len(merged_out[\"nodes\"])} nodes, {len(merged_out[\"edges\"])} edges)')
 

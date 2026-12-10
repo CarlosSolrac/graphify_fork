@@ -1259,6 +1259,13 @@ def _disambiguate_colliding_node_ids(
     salted (``b_swift_int`` for a type ``Int`` two files reference). A batch
     stub with one of these ids collides with it just as it would in a full
     build, so it is salted with its own path even when it is alone in the batch.
+
+    A node whose id is salted records the id it had before in ``pre_salt_id``
+    (the first one, should it be salted again); an unsalted node has no such
+    field. Passes that run before this one, such as the Python package-import
+    repoint, see the unsalted ids, and an incremental run hands them the stored
+    nodes of unchanged files, whose ids are already salted: ``pre_salt_id``
+    tells it which id a full build held at that point.
     """
     _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
@@ -1317,6 +1324,9 @@ def _disambiguate_colliding_node_ids(
             remap[(old_id, source_key)] = new_id
             if new_id != old_id:
                 node["id"] = new_id
+                # The id other passes saw before this salting; an incremental
+                # run reads it off the stored node (see the docstring).
+                node.setdefault("pre_salt_id", old_id)
         for node in group:
             for folded_file in folded_files.get(id(node), ()):
                 folded_key = _source_key(folded_file, root)

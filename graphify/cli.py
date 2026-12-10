@@ -3924,6 +3924,11 @@ def dispatch_command(cmd: str) -> None:
             print(f"[graphify merge-driver] error loading graphs: {exc}", file=sys.stderr)
             sys.exit(1)  # surface the conflict so git doesn't accept a corrupt merge
         merged = _nx.compose(G_cur, G_oth)
+        # compose keeps either side's marker, but a union of two graphs is no
+        # build: each side salted only its own collisions. Dropping the marker
+        # makes the next incremental run rebuild once, which marks it again.
+        from graphify.export import PRE_SALT_IDS_MARKER
+        merged.graph.pop(PRE_SALT_IDS_MARKER, None)
         if merged.number_of_nodes() > _MERGE_MAX_NODES:
             print(
                 f"[graphify merge-driver] merged graph has {merged.number_of_nodes()} nodes, "
@@ -4118,6 +4123,9 @@ def dispatch_command(cmd: str) -> None:
         # with internal duplicates) so attach_hyperedges dedups the full
         # collection by id from a clean slate.
         merged.graph.pop("hyperedges", None)
+        # Every id is repo-prefixed, so no input's pre-salt ids describe them.
+        from graphify.export import PRE_SALT_IDS_MARKER
+        merged.graph.pop(PRE_SALT_IDS_MARKER, None)
         if collected_hyperedges:
             from graphify.export import attach_hyperedges as _attach
             _attach(merged, collected_hyperedges)
@@ -4859,6 +4867,8 @@ def dispatch_command(cmd: str) -> None:
             detect_incremental as _detect_incremental,
             save_manifest as _save_manifest,
         )
+        from graphify.build import vouches_for_pre_salt_ids as _vouches_for_pre_salt_ids
+        from graphify.export import PRE_SALT_IDS_MARKER, records_pre_salt_ids
         manifest_path = graphify_out / "manifest.json"
         existing_graph_path = graphify_out / "graph.json"
         # #1925: a missing manifest.json must not degrade to a full scan that
@@ -4898,6 +4908,9 @@ def dispatch_command(cmd: str) -> None:
             )
 
         saved_graph = None
+        # Whether the existing graph vouches for its pre-salt id records
+        # (export.records_pre_salt_ids); only an incremental run reads it.
+        _stored_pre_salt_ids = False
         if not has_path:
             detection = {}
             code_files = []
@@ -4931,6 +4944,7 @@ def dispatch_command(cmd: str) -> None:
             excluded_files = list(detection.get("excluded_files", []))
             unchanged_total = sum(len(v) for v in detection.get("unchanged_files", {}).values())
             saved_graph = _read_graph_for_extraction(existing_graph_path)
+            _stored_pre_salt_ids = records_pre_salt_ids((saved_graph or {}).get("graph"))
             # #1909: derive the prune set from the existing graph itself, not
             # just the manifest. A file that became excluded without ever
             # being manifest-listed (every pre-#1897 graph is in this state)
@@ -5293,6 +5307,18 @@ def dispatch_command(cmd: str) -> None:
         # C++ forward-declaration or ID-collision reconciliation.
         if not (code_files or deleted_files or excluded_files or graph_stale_sources):
             saved_graph = None
+        # The incremental AST pass guards Python package aliases with the
+        # unchanged files' pre-salt ids. A graph written before they were
+        # recorded cannot tell a salted id from an unsalted one, so all code is
+        # re-extracted once, without stale context, and parsed again: an
+        # unchanged file's AST cache entry replays how its imports resolved
+        # before the change. The merge keeps its incremental prune rules.
+        _pre_salt_fallback = (
+            saved_graph is not None and not _refresh_js_resolution and not _stored_pre_salt_ids
+        )
+        if _pre_salt_fallback:
+            print("[graphify extract] graph.json predates pre-salt id records; re-extracting all code.")
+            code_files = [Path(p) for p in files_by_type.get("code", [])]
         ast_result: dict = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
         if code_files or saved_graph is not None:
             from graphify.extract import extract as _ast_extract
@@ -5306,6 +5332,8 @@ def dispatch_command(cmd: str) -> None:
                 ast_kwargs["max_workers"] = cli_max_workers
             if _refresh_js_resolution or force:
                 ast_kwargs["refresh_astro_cache"] = True
+            if _pre_salt_fallback:
+                ast_kwargs["refresh_paths"] = list(code_files)
             # #2437/#2438 (the `graphify update` twin of watch's #2406 fix): an
             # incremental re-scan extracts only the changed code files, so the
             # cross-file resolvers cannot see a callee living in an unchanged
@@ -5317,7 +5345,7 @@ def dispatch_command(cmd: str) -> None:
             # live corpus — never a re-extracted, deleted, or excluded file, so
             # stale symbols cannot resurrect. Fails open (changed-batch-only
             # resolution, the pre-fix behavior) on an unreadable graph.
-            if saved_graph is not None and not _refresh_js_resolution:
+            if saved_graph is not None and not _refresh_js_resolution and not _pre_salt_fallback:
                 _ctx_nodes: list[dict] = []
                 _ctx_edges: list[dict] = []
                 try:
@@ -5361,6 +5389,7 @@ def dispatch_command(cmd: str) -> None:
                     # names (absent from the manifest) is gone too, so its
                     # importers are widened like a deleted file's.
                     from graphify.watch import (
+                        _context_bare_stub_ids,
                         _context_salted_stub_ids,
                         _incremental_partners,
                     )
@@ -5391,11 +5420,21 @@ def dispatch_command(cmd: str) -> None:
                         saved_graph.get("nodes", []),
                         saved_graph.get("links", saved_graph.get("edges", [])),
                         _ctx_identity,
-                        _ctx_root,
                         _ctx_live,
                     )
                     if _ctx_stub_ids:
                         ast_kwargs["resolution_context_stub_ids"] = _ctx_stub_ids
+                    # Ones it references unsalted: a Python package alias must
+                    # not shadow them, as in a full build. Salted stub ids are
+                    # left out; their bare ids are the ones above.
+                    _ctx_bare_stub_ids = _context_bare_stub_ids(
+                        saved_graph.get("nodes", []),
+                        saved_graph.get("links", saved_graph.get("edges", [])),
+                        _ctx_identity,
+                        _ctx_live,
+                    )
+                    if _ctx_bare_stub_ids:
+                        ast_kwargs["resolution_context_bare_stub_ids"] = _ctx_bare_stub_ids
                     for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):
                             continue
@@ -5421,7 +5460,7 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields",
-                            "_go_package_path",
+                            "_go_package_path", "pre_salt_id",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]
@@ -5518,6 +5557,7 @@ def dispatch_command(cmd: str) -> None:
                 except Exception:
                     _ctx_nodes, _ctx_edges = [], []
                     ast_kwargs.pop("resolution_context_stub_ids", None)
+                    ast_kwargs.pop("resolution_context_bare_stub_ids", None)
                 # Only the context lists are needed; free the full parse.
                 saved_graph = None
                 if _ctx_nodes:
@@ -5851,6 +5891,9 @@ def dispatch_command(cmd: str) -> None:
             "output_tokens": ast_result.get("output_tokens", 0) + sem_result.get("output_tokens", 0),
             "extracted_sources": list(ast_result.get("extracted_sources", [])),
             "failed_sources": list(ast_result.get("failed_sources", [])),
+            # Only the AST pass salts ids, so its result alone decides whether
+            # this extraction vouches for its pre_salt_id records.
+            **({"graph": {PRE_SALT_IDS_MARKER: True}} if _vouches_for_pre_salt_ids(ast_result) else {}),
         }
 
         graph_json_path = graphify_out / "graph.json"
@@ -6061,6 +6104,7 @@ def dispatch_command(cmd: str) -> None:
                         graph_path=existing_graph_path,
                         prune_sources=_raw_prune_sources or None,
                         root=target,
+                        code_rebuilt_in_full=_pre_salt_fallback,
                     )
                 except RuntimeError as exc:
                     # Existing graph present but unparseable: refuse to
@@ -6227,6 +6271,7 @@ def dispatch_command(cmd: str) -> None:
                     dedup=not no_dedup,
                     dedup_llm_backend=dedup_backend,
                     root=target,
+                    code_rebuilt_in_full=_pre_salt_fallback,
                 )
                 _shrink = _handle_unverified_semantic_shrink(
                     G.graph.get("_unverified_semantic_shrink") if hasattr(G, "graph") else None,

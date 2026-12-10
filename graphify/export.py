@@ -201,6 +201,25 @@ from graphify.exporters.html import to_html  # noqa: E402,F401
 # Increment when the persisted graph structure changes incompatibly for consumers.
 GRAPH_SCHEMA_VERSION = 1
 
+# Key in graph.json's graph-level metadata, next to ``schema_version``. True
+# means every AST node in the graph was written by an extractor that records
+# ``pre_salt_id`` on each node whose id it salts, so a node without one was
+# never salted. extract() marks its result; build, merge and reconcile keep the
+# mark only while every input they take AST nodes from holds it
+# (build.vouches_for_pre_salt_ids). to_json writes whatever the graph carries
+# and never adds it.
+PRE_SALT_IDS_MARKER = "pre_salt_ids"
+
+
+def records_pre_salt_ids(graph_metadata: object) -> bool:
+    """Whether graph-level metadata vouches for the graph's ``pre_salt_id`` records.
+
+    An incremental run guards Python package aliases with the pre-salt ids of
+    unchanged files' stored nodes; on a graph written before they were recorded
+    it cannot tell a salted id from an unsalted one, and has to rebuild in full.
+    """
+    return isinstance(graph_metadata, dict) and graph_metadata.get(PRE_SALT_IDS_MARKER) is True
+
 
 def _graphify_version() -> str | None:
     """Return the installed graphify version for graph provenance."""
