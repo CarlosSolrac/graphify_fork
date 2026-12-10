@@ -535,7 +535,24 @@ def _namespace_src_module_parts(parts: tuple[str, ...]) -> tuple[str, ...] | Non
     return after
 
 
-def _repoint_python_package_imports(paths, all_nodes, all_edges, root) -> None:
+def _python_context_paths(context_nodes, root) -> list[Path]:
+    """Existing Python files (`.py`/`.pyi`, or an extension `.graphifyrc` maps to
+    Python) behind read-only context nodes, one entry per node (a relative
+    source_file is anchored on `root`)."""
+    found = []
+    for context_node in context_nodes or []:
+        source_file = context_node.get("source_file")
+        if not source_file or effective_suffix(source_file).lower() not in (".py", ".pyi"):
+            continue
+        context_path = Path(source_file)
+        if not context_path.is_absolute():
+            context_path = root / context_path
+        if context_path.is_file():
+            found.append(context_path)
+    return found
+
+
+def _repoint_python_package_imports(paths, all_nodes, all_edges, root, context_nodes=None) -> None:
     """Repoint Python absolute-import edges to the real file node under a nested
     (e.g. ``src/``) package root (#2072).
 
@@ -549,12 +566,45 @@ def _repoint_python_package_imports(paths, all_nodes, all_edges, root) -> None:
     and rewrite matching ``imports``/``imports_from`` edge targets. Guards: never
     shadow an existing node id, and drop an alias claimed by more than one file
     (ambiguous -> leave dangling, as before). Files whose package root IS the
-    scan root are skipped (ids already coincide)."""
+    scan root are skipped (ids already coincide).
+
+    On an incremental run `paths` also lists the unchanged Python files and
+    `context_nodes` holds the unchanged corpus's read-only nodes, so the alias
+    map matches a full build's. The shadow guard must see the ids a full build
+    holds at this point, which are not yet salted: a full build salts colliding
+    file ids (`pkg.py` + `pkg.ts` -> `pkg_py_pkg`) only after this pass, while
+    the stored context ids already are. So the guard takes each context file's
+    unsalted file-node id (`pkg`), and in place of a stored id that is that file
+    id's salted form (`pkg_py_pkg`, or its hash-salted form, as
+    `_disambiguate_colliding_node_ids` mints them) it keeps only the unsalted
+    one; every other context id is guarded as stored. Context nodes are never
+    mutated; only edges in `all_edges` are repointed."""
     try:
         root = Path(root).resolve()
     except OSError:
         root = Path(root)
     node_ids = {n.get("id") for n in all_nodes if isinstance(n, dict)}
+    context_by_file: dict[str, list[dict]] = {}
+    for n in context_nodes or []:
+        if n.get("source_file"):
+            context_by_file.setdefault(n["source_file"], []).append(n)
+        else:
+            node_ids.add(n.get("id"))
+    for source_file, file_nodes in context_by_file.items():
+        context_path = Path(source_file)
+        if not context_path.is_absolute():
+            context_path = root / context_path
+        try:
+            file_id = _file_node_id(_resolve_cached(context_path).relative_to(root))
+        except (ValueError, OSError):
+            node_ids.update(n.get("id") for n in file_nodes)
+            continue
+        # Same forms `_disambiguate_colliding_node_ids` mints for a colliding id.
+        source_key = _node_disambiguation_source_key(file_nodes[0], root)
+        salt = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:6]
+        salted = {_make_id(source_key, file_id), _make_id(source_key, file_id, salt)}
+        node_ids.add(file_id)
+        node_ids.update(n.get("id") for n in file_nodes if n.get("id") not in salted)
     alias_to_files: dict[str, set[str]] = {}
     for p in paths:
         if effective_suffix(p).lower() not in (".py", ".pyi"):
@@ -13162,7 +13212,10 @@ def extract(
             run by `run_language_resolvers` (#2437) — so a changed caller can
             still bind `foo()`, `obj.method()`, or `submit(handler)` to an
             unchanged callee. JS/TS resolution may read unchanged modules for
-            export facts. Context nodes are never mutated or returned. Raw calls
+            export facts, and the Python absolute-import passes read unchanged
+            Python files for module and package aliases (an unchanged
+            `pkg/__init__.py` still receives `import pkg`). Context nodes are
+            never mutated or returned. Raw calls
             come only from `paths`, so emitted edges are owned by re-extracted files.
         resolution_context_edges: structural resolver edges from the same
             unchanged corpus (#2437). These map receiver types to their methods
@@ -13261,16 +13314,8 @@ def extract(
                                         if _cpp_source_key(n.get("source_file", ""), root) not in refreshed]
             resolution_context_edges = [e for e in resolution_context_edges or []
                                         if _cpp_source_key(e.get("source_file", ""), root) not in refreshed]
-    python_scan_paths = list(paths)
-    for context_node in resolution_context_nodes or []:
-        source_file = context_node.get("source_file")
-        if not source_file or Path(source_file).suffix.lower() != ".py":
-            continue
-        context_path = Path(source_file)
-        if not context_path.is_absolute():
-            context_path = root / context_path
-        if context_path.is_file():
-            python_scan_paths.append(context_path)
+    python_context_paths = _python_context_paths(resolution_context_nodes, root)
+    python_scan_paths = list(paths) + [p for p in python_context_paths if p.suffix.lower() == ".py"]
     python_module_alias_files, scan_root_aliases = _python_absolute_import_alias_files(
         python_scan_paths, root
     )
@@ -14296,8 +14341,13 @@ def extract(
 
     # Repoint Python absolute imports onto the real file nodes under a nested
     # (src/) package root before the resolver/import-evidence passes run, so the
-    # graph is identical regardless of scan root (#2072).
-    _repoint_python_package_imports(paths, all_nodes, all_edges, root)
+    # graph is identical regardless of scan root (#2072). The unchanged corpus
+    # widens the alias map, so an incremental batch importing an unchanged
+    # package (`import mod_b` -> `mod_b/__init__.py`) resolves as a full build.
+    _repoint_python_package_imports(
+        list(dict.fromkeys([*paths, *python_context_paths])), all_nodes, all_edges, root,
+        context_nodes=resolution_context_nodes,
+    )
     _repoint_python_sibling_imports(paths, all_nodes, all_edges, root)
     _repoint_python_sys_path_imports(per_file, all_nodes, all_edges, root)
     _merge_swift_extensions(per_file, all_nodes, all_edges)
