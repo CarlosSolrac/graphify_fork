@@ -1508,6 +1508,11 @@ _STUB_PARTNER_CASES = {
         {"b.swift": "func b() -> Bool { return true }\n"},
         [],
     ),
+    "cpp-qualified-second-user-added": (
+        {"a.cpp": "void a(ns::Widget x) { }\n"},
+        {"b.cpp": "void b(ns::Widget x) { }\n"},
+        [],
+    ),
     "python-second-user-added": (
         {"a.py": "def f(x: Config):\n    return x\n"},
         {"b.py": "def g(x: Config):\n    return x\n"},
@@ -1605,6 +1610,18 @@ def test_stub_user_partners_matches_names_the_way_ids_are_made(tmp_path: Path, s
     assert _stub_partners(tmp_path, [_stub(stub)], edges, written={"d.swift": text}, targets=["d.swift"]) == [
         "a.swift",
     ]
+
+
+def test_stub_user_partners_matches_a_qualified_name_by_its_label(tmp_path: Path) -> None:
+    stub = "cpp_qualified_ns_widget_6c6266f0"
+    edges = [_ref("a_a", stub, "a.swift")]
+    nodes = [_stub(stub, label="Widget")]
+    found = _stub_partners(tmp_path, nodes, edges, written={"d.swift": "void b(ns::Widget x) {}\n"}, targets=["d.swift"])
+    assert found == ["a.swift"]
+    # A label no changed file names, and a stub without a label, match nothing.
+    assert _stub_partners(tmp_path, nodes, edges, written={"d.swift": "int x;\n"}, targets=["d.swift"]) == []
+    nodes = [{"id": stub, "file_type": "code"}]
+    assert _stub_partners(tmp_path, nodes, edges, written={"d.swift": "Widget x;\n"}, targets=["d.swift"]) == []
 
 
 def test_stub_user_partners_skips_what_cannot_be_a_partner(tmp_path: Path) -> None:

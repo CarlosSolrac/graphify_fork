@@ -930,7 +930,8 @@ def _stub_user_partners(
     stub, or that file keeps the shared ``int`` a full build never holds. A
     target's references are only known after extraction, so its text is
     searched for the stub's name instead (words normalised like ids, so
-    case and non-ASCII letters match; every ``_`` part a whole word); a file that merely mentions the name costs a re-extraction,
+    case and non-ASCII letters match; every ``_`` part of the id, or every word of
+    the label, a whole word); a file that merely mentions the name costs a re-extraction,
     never a wrong edge. Salted stubs need no partner: extract() is told the id
     is taken (``_context_salted_stub_ids``), and the last holder is joined by
     ``_id_collision_partners``.
@@ -964,9 +965,18 @@ def _stub_user_partners(
         except OSError:
             continue
         words.update(normalize_id(word) for word in re.findall(r"[^\W_]+", text))
+    # A qualified name (C++ ``ns::Widget``) has an id no text spells
+    # (``cpp_qualified_ns_widget_6c6266f0``); its label is the name written.
+    label_words: dict[str, list[str]] = {}
+    for node in stored_nodes:
+        if node.get("id") in users and isinstance(node.get("label"), str):
+            label_words[node["id"]] = [
+                normalize_id(word) for word in re.findall(r"[^\W_]+", node["label"])
+            ]
     mentioned = {
         stub for stub in users
         if all(part in words for part in stub.split("_") if part)
+        or (label_words.get(stub) and all(word in words for word in label_words[stub]))
     }
     if not mentioned:
         return []
