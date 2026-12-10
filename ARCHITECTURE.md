@@ -95,7 +95,8 @@ A node whose ID is salted apart from a colliding one records its previous ID in
 as the Python package-import repoint, read it from unchanged files' stored
 nodes instead of their salted IDs. The `pre_salt_ids` flag in `graph.json`'s
 graph metadata says every AST node was written with these records. Without it,
-an incremental `update` or `extract` that has code to re-extract rebuilds the
+an incremental `extract` that has code to re-extract, or any incremental
+`update` (even one whose changed files are not code), rebuilds the
 code graph in full once. It parses every code file again rather than replaying
 the AST cache, and drops stored source-less stubs the rebuild no longer emits,
 as a full build would. It keeps the run's own eviction rules, so a hook run still preserves
