@@ -1585,7 +1585,7 @@ def _stub_partners(tmp_path: Path, nodes: list[dict], edges: list[dict], *, writ
     return [p.name for p in found]
 
 
-def _stub(nid: str, **extra: str) -> dict:
+def _stub(nid: str, **extra: str | bool) -> dict:
     return {"id": nid, "label": nid, "file_type": "code", **extra}
 
 
@@ -1647,10 +1647,14 @@ def test_stub_user_partners_joins_every_user_outside_the_targets(tmp_path: Path)
 
 
 def test_stub_user_partners_skips_what_cannot_be_a_partner(tmp_path: Path) -> None:
-    written = {"d.swift": "func d(x: Int) {}\n"}
+    written = {"d.swift": "func d(x: Int) {} // requests\n"}
     edges = [_ref("a_swift_a", "int", "a.swift")]
-    # A salted stub, a sourced node and a stub nothing references.
-    nodes = [_stub("int", pre_salt_id="int"), _stub("float", source_file="x.swift"), _stub("")]
+    # A salted stub, a sourced node, an empty id and an external stub.
+    nodes = [
+        _stub("int", pre_salt_id="int"), _stub("float", source_file="x.swift"), _stub(""),
+        _stub("requests", external=True),
+    ]
+    edges.append(_ref("a_swift_a", "requests", "a.swift"))
     assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == []
     # Only import edges, an edge without a file, and a file the identity rejects.
     edges = [

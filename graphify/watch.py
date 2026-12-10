@@ -932,7 +932,8 @@ def _stub_user_partners(
     searched for the stub's name instead (words normalised like ids, so
     case and non-ASCII letters match; every ``_`` part of the id, or every word of
     the label, a whole word); a file that merely mentions the name costs a re-extraction,
-    never a wrong edge. Salted stubs need no partner: extract() is told the id
+    never a wrong edge. External stubs (``requests``) are never salted and are left
+    out. Salted stubs need no partner: extract() is told the id
     is taken (``_context_salted_stub_ids``), and the last holder is joined by
     ``_id_collision_partners``.
     """
@@ -941,7 +942,7 @@ def _stub_user_partners(
     stubs = {
         node["id"] for node in stored_nodes
         if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
-        and not node.get("pre_salt_id")
+        and not node.get("pre_salt_id") and not node.get("external")
     }
     if not stubs:
         return []
