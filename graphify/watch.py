@@ -912,6 +912,94 @@ def _py_shadowed_importers(
     return [corpus[key] for key in sorted(partners)]
 
 
+def _stub_user_partners(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files holding a bare sourceless stub that a target may now reference too.
+
+    A type no file defines (Swift ``Int``, a Python annotation ``Config``) is
+    one bare stub (``int``) while a single file references it. A full build
+    salts a copy per file (``a_swift_int``, ``b_swift_int``) as soon as two files
+    of the batch reference it, so a target that starts referencing the type
+    must be re-extracted together with the unchanged file that holds the bare
+    stub, or that file keeps the shared ``int`` a full build never holds. A
+    target's references are only known after extraction, so its text is
+    searched for the stub's name instead (words normalised like ids, so
+    case and non-ASCII letters match; every ``_`` part of the id, or every word of
+    the label, a whole word); a file that merely mentions the name costs a re-extraction,
+    never a wrong edge. External stubs (``requests``) are never salted and are left
+    out. Salted stubs need no partner: extract() is told the id
+    is taken (``_context_salted_stub_ids``), and the last holder is joined by
+    ``_id_collision_partners``.
+    """
+    from graphify.ids import normalize_id
+
+    stubs = {
+        node["id"] for node in stored_nodes
+        if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
+        and not node.get("pre_salt_id") and not node.get("external")
+    }
+    if not stubs:
+        return []
+    users: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        if edge.get("relation") in _IMPORT_EDGE_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file") or ""))
+        if not owner:
+            continue
+        for end in (edge.get("source"), edge.get("target")):
+            if isinstance(end, str) and end in stubs:
+                users.setdefault(end, set()).add(owner)
+    # A target that is the stub's only user needs no partner. Stubs several
+    # files hold are kept: a hinted reference to a never-salted type (a Swift
+    # superclass `Base` held bare by two files) still gets a salted copy in a
+    # full build, which no user count can tell in advance.
+    have = {key for p in targets if (key := identity(str(p)))}
+    users = {stub: owners - have for stub, owners in users.items() if owners - have}
+    if not users:
+        return []
+
+    words: set[str] = set()
+    for target in targets:
+        try:
+            text = target.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        words.update(normalize_id(word) for word in re.findall(r"[^\W_]+", text))
+    # A qualified name (C++ ``ns::Widget``) has an id no text spells
+    # (``cpp_qualified_ns_widget_6c6266f0``); its label is the name written.
+    label_words: dict[str, list[str]] = {}
+    for node in stored_nodes:
+        if node.get("id") in users and isinstance(node.get("label"), str):
+            label_words[node["id"]] = [
+                normalize_id(word) for word in re.findall(r"[^\W_]+", node["label"])
+            ]
+    mentioned = {
+        stub for stub in users
+        if all(part in words for part in stub.split("_") if part)
+        or (label_words.get(stub) and all(word in words for word in label_words[stub]))
+    }
+    if not mentioned:
+        return []
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+    partners = {owner for stub in mentioned for owner in users[stub]}
+    return [corpus[key] for key in sorted(partners) if key in corpus]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -923,7 +1011,8 @@ def _incremental_partners(
 ) -> list[Path]:
     """Unchanged files an incremental run must re-extract along with ``targets``.
 
-    Chained widening: id-collision partners first, then the importers of any
+    Chained widening: id-collision partners first, then the unchanged users of
+    a bare sourceless stub a target may now reference too, then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
     waiting on a placeholder an added file may satisfy, then the JS/TS and
     Python importers whose import an added file now resolves or shadows
@@ -936,6 +1025,8 @@ def _incremental_partners(
     collision = _id_collision_partners(
         targets, deleted, code_files, nodes, identity, root, exclude, edges,
     )
+    stub_users = _stub_user_partners(targets, code_files, nodes, edges, identity, exclude)
+    collision += stub_users
     widened = targets + collision
     deleted_importers = _deleted_import_partners(
         widened, deleted, code_files, nodes, edges, identity, exclude,

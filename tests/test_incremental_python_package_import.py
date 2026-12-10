@@ -545,6 +545,9 @@ def test_extract_cli_passes_bare_stub_ids(
         raise RuntimeError("unreadable context")
 
     monkeypatch.setattr(extractmod, "extract", spy)
+    # The changed app.py names `config`, so the partner search would re-extract
+    # other.py with it; keep that file unchanged to measure the stub context.
+    monkeypatch.setattr(watchmod, "_stub_user_partners", lambda *args: [])
     if context_fails:
         monkeypatch.setattr(watchmod, "_context_bare_stub_ids", fail)
     _write(tmp_path, {"app.py": f"import config\n\n{_APP}"})
@@ -892,16 +895,25 @@ def test_fallback_marks_nodes_named_after_unscanned_sources(tmp_path: Path, comm
 
 @pytest.mark.parametrize("command", ["extract", "extract-clustered"])
 def test_fallback_drops_a_stale_stub_the_raw_merge_carried(tmp_path: Path, command: str) -> None:
-    # The raw `extract --no-cluster` merge keeps a stub whose last reference was
-    # edited away (#5726), so it lingers isolated, and a later clustered merge
-    # spares it as an isolate it did not strand. The fallback rebuilds all code,
-    # so the stub is stale: it is dropped and does not keep the graph unmarked.
+    # An older raw `extract --no-cluster` merge kept a stub whose last reference
+    # was edited away (#5726), so it lingers isolated, and a later clustered
+    # merge spares it as an isolate it did not strand. The fallback rebuilds all
+    # code, so the stub is stale: it is dropped and does not keep the graph unmarked.
     raw = _FALLBACK_COMMANDS["extract"]
     args = _FALLBACK_COMMANDS[command]
     incremental = tmp_path / "incremental"
     _write(incremental, {"app.py": _APP, "g.py": "def g(x: Config): ...\n"})
     _run_args(incremental, *raw)
     stubs = _sourceless(incremental)
+    # Leave the stub isolated, as that merge did.
+    path = incremental / "graphify-out" / "graph.json"
+    graph = _graph(incremental)
+    stub_ids = {nid for nid, _ in stubs}
+    key = "links" if "links" in graph else "edges"
+    graph[key] = [
+        e for e in graph[key] if e["source"] not in stub_ids and e["target"] not in stub_ids
+    ]
+    path.write_text(json.dumps(graph), encoding="utf-8")
     _write(incremental, {"g.py": "def g(x): ...\n"})
     _run_args(incremental, *raw)
     assert stubs and _sourceless(incremental) == stubs
@@ -1188,13 +1200,17 @@ _MERGE_CASES: dict[str, tuple[list[dict], list[dict], bool, dict, bool, bool]] =
                marked=True),
         True, True,
     ),
-    # A stub the fresh pass no longer emits: build_merge sweeps it as an
-    # orphan, the raw merge carries it (#5726). Outside the fallback the merge
-    # cannot tell a stale stub from one an unchanged file still needs, so the
-    # raw result stays unmarked; _FALLBACK_MERGE_CASES drops it.
+    # A stub the fresh pass no longer emits and no surviving edge names: both
+    # merges sweep it as an orphan, so it no longer keeps the result unmarked.
     "unmarked-stored-dropped-stub": (
         [_ast_fn("app_main", "app.py"), _ast_stub("int")], [_ref("app_main", "int", "app.py")], False,
-        _chunk([_ast_fn("app_main", "app.py")], marked=True), True, False,
+        _chunk([_ast_fn("app_main", "app.py")], marked=True), True, True,
+    ),
+    # An already isolated stub no stored edge names was not stranded by this
+    # run, so outside the fallback it is kept, and nothing vouches for it.
+    "unmarked-stored-isolated-stub": (
+        [_ast_fn("app_main", "app.py"), _ast_stub("int")], [], False,
+        _chunk([_ast_fn("app_main", "app.py")], marked=True), False, False,
     ),
     # A node named after no scanned file, such as the placeholder of
     # `import('left-pad')`: app.py's re-extract emits it again, and its fresh
@@ -1465,3 +1481,201 @@ def test_watch_fallback_keeps_stubs_a_preserved_file_references(tmp_path: Path) 
     assert "config" in nodes
     assert {edge for edge in before[1] if edge[1] == "config"} <= edges
     assert not _marked(tmp_path)
+
+
+# (files of the first run, files the second run writes, files the second run
+# deletes). A sourceless stub type (Swift `Int`, a Python annotation `Config`)
+# is salted per file only while two files of one build reference it.
+_STUB_PARTNER_CASES = {
+    "swift-second-user-added": (
+        {"a.swift": "func a(x: Int) -> Int { return x }\n"},
+        {"b.swift": "func b(x: Int) -> Int { return x }\n"},
+        [],
+    ),
+    "swift-second-user-removed": (
+        _SWIFT_INT_FILES, {}, ["b.swift"],
+    ),
+    "swift-user-edited-to-reference": (
+        {
+            "a.swift": "func a(x: Int) -> Int { return x }\n",
+            "b.swift": "func b() -> Bool { return true }\n",
+        },
+        {"b.swift": "func b(x: Int) -> Int { return x }\n"},
+        [],
+    ),
+    "swift-user-edited-to-drop-reference": (
+        _SWIFT_INT_FILES,
+        {"b.swift": "func b() -> Bool { return true }\n"},
+        [],
+    ),
+    "cpp-qualified-second-user-added": (
+        {"a.cpp": "void a(ns::Widget x) { }\n"},
+        {"b.cpp": "void b(ns::Widget x) { }\n"},
+        [],
+    ),
+    "swift-superclass-stub-gains-a-typed-user": (
+        {
+            "a.swift": "class A: Base {}\n",
+            "b.swift": "class B: Base {}\n",
+        },
+        {"c.swift": "func c(x: Base) -> Base { return x }\n"},
+        [],
+    ),
+    "python-second-user-added": (
+        {"a.py": "def f(x: Config):\n    return x\n"},
+        {"b.py": "def g(x: Config):\n    return x\n"},
+        [],
+    ),
+    "python-second-user-removed": (
+        {
+            "a.py": "def f(x: Config):\n    return x\n",
+            "b.py": "def g(x: Config):\n    return x\n",
+        },
+        {}, ["b.py"],
+    ),
+}
+
+
+@pytest.mark.parametrize("command", sorted(_FALLBACK_COMMANDS))
+@pytest.mark.parametrize("case", sorted(_STUB_PARTNER_CASES))
+def test_incremental_run_re_extracts_the_other_users_of_a_stub(
+    tmp_path: Path, case: str, command: str
+) -> None:
+    before, written, deleted = _STUB_PARTNER_CASES[case]
+    args = _FALLBACK_COMMANDS[command]
+
+    incremental = tmp_path / "incremental"
+    _write(incremental, before)
+    _run_args(incremental, *args)
+    _write(incremental, written)
+    for rel in deleted:
+        incremental.joinpath(rel).unlink()
+    assert _FALLBACK_MESSAGES[command] not in _run_args(incremental, *args)
+
+    full = tmp_path / "full"
+    _write(full, {**before, **written})
+    for rel in deleted:
+        full.joinpath(rel).unlink()
+    _run_args(full, *args)
+
+    assert _sourceless(incremental) == _sourceless(full)
+    assert _shape(incremental) == _shape(full)
+
+
+def _stub_partners(tmp_path: Path, nodes: list[dict], edges: list[dict], *, written: dict[str, str],
+                   targets: list[str], absent: tuple[str, ...] = (),
+                   excluded: tuple[str, ...] = (), unplaced: tuple[str, ...] = ()) -> list[str]:
+    from graphify.watch import _stub_user_partners
+
+    names = ("a.swift", "b.swift", "c.swift")
+    _write(tmp_path, {rel: "x = 1\n" for rel in names if rel not in absent})
+    _write(tmp_path, written)
+    root = tmp_path.resolve()
+
+    def identity(source_file: str) -> str | None:
+        # A leading "?" stands for a source file the corpus cannot place.
+        if not source_file or source_file.startswith("?") or Path(source_file).name in unplaced:
+            return None
+        return (root / source_file).as_posix()
+
+    found = _stub_user_partners(
+        [root / t for t in targets], [root / n for n in (*names, *written)], nodes, edges,
+        identity, {root / e for e in excluded},
+    )
+    return [p.name for p in found]
+
+
+def _stub(nid: str, **extra: str | bool) -> dict:
+    return {"id": nid, "label": nid, "file_type": "code", **extra}
+
+
+def test_stub_user_partners_joins_the_users_of_a_stub_a_target_mentions(tmp_path: Path) -> None:
+    nodes = [_stub("int"), _stub("foo_bar")]
+    edges = [
+        _ref("a_swift_a", "int", "a.swift"),
+        _ref("b_swift_b", "foo_bar", "b.swift"),
+    ]
+    written = {"d.swift": "func d(x: Int) {}\n"}
+    # `Int` is named, `Foo` alone does not name `foo_bar`.
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == ["a.swift"]
+    written = {"d.swift": "let FooBar = 1\n// foo.bar\n"}
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == ["b.swift"]
+    written = {"d.swift": "let foo = 1\n"}
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == []
+
+
+@pytest.mark.parametrize(("stub", "text"), [
+    ("café", "def f(x: Café): ...\n"),
+    ("grösse", "let x: Größe\n"),
+    ("数値", "func b(x: 数値) {}\n"),
+    ("foo_bar", "let x: foo_bar\n"),
+])
+def test_stub_user_partners_matches_names_the_way_ids_are_made(tmp_path: Path, stub: str, text: str) -> None:
+    edges = [_ref("a_swift_a", stub, "a.swift")]
+    assert _stub_partners(tmp_path, [_stub(stub)], edges, written={"d.swift": text}, targets=["d.swift"]) == [
+        "a.swift",
+    ]
+
+
+def test_stub_user_partners_matches_a_qualified_name_by_its_label(tmp_path: Path) -> None:
+    stub = "cpp_qualified_ns_widget_6c6266f0"
+    edges = [_ref("a_a", stub, "a.swift")]
+    nodes = [_stub(stub, label="Widget")]
+    found = _stub_partners(tmp_path, nodes, edges, written={"d.swift": "void b(ns::Widget x) {}\n"}, targets=["d.swift"])
+    assert found == ["a.swift"]
+    # A label no changed file names, and a stub without a label, match nothing.
+    assert _stub_partners(tmp_path, nodes, edges, written={"d.swift": "int x;\n"}, targets=["d.swift"]) == []
+    nodes = [{"id": stub, "file_type": "code"}]
+    assert _stub_partners(tmp_path, nodes, edges, written={"d.swift": "Widget x;\n"}, targets=["d.swift"]) == []
+
+
+def test_stub_user_partners_joins_every_user_outside_the_targets(tmp_path: Path) -> None:
+    written = {"d.swift": "func d(x: Int) {}\n"}
+    nodes = [_stub("int")]
+    # Two files hold the bare stub (a superclass `Base`): a full build still
+    # salts a hinted reference to it, so both are joined.
+    edges = [_ref("a_a", "int", "a.swift"), _ref("b_b", "int", "b.swift")]
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == [
+        "a.swift", "b.swift",
+    ]
+    # The only user is itself the changed file.
+    edges = [_ref("a_a", "int", "a.swift")]
+    assert _stub_partners(tmp_path, nodes, edges, written={"a.swift": "Int\n"}, targets=["a.swift"]) == []
+    # A document holds the stub too: the code user is still joined.
+    edges = [_ref("a_a", "int", "a.swift"), {**_ref("readme", "int", "README.md"), "_origin": "semantic"}]
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == ["a.swift"]
+
+
+def test_stub_user_partners_skips_what_cannot_be_a_partner(tmp_path: Path) -> None:
+    written = {"d.swift": "func d(x: Int) {} // requests\n"}
+    edges = [_ref("a_swift_a", "int", "a.swift")]
+    # A salted stub, a sourced node, an empty id and an external stub.
+    nodes = [
+        _stub("int", pre_salt_id="int"), _stub("float", source_file="x.swift"), _stub(""),
+        _stub("requests", external=True),
+    ]
+    edges.append(_ref("a_swift_a", "requests", "a.swift"))
+    assert _stub_partners(tmp_path, nodes, edges, written=written, targets=["d.swift"]) == []
+    # Only import edges, an edge without a file, and a file the identity rejects.
+    edges = [
+        {**_ref("a_swift_a", "int", "a.swift"), "relation": "imports_from"},
+        _ref("b_swift_b", "int", ""),
+        _ref("c_swift_c", "int", "?c.swift"),
+    ]
+    assert _stub_partners(tmp_path, [_stub("int")], edges, written=written, targets=["d.swift"]) == []
+    # A target that cannot be read names nothing.
+    edges = [_ref("a_swift_a", "int", "a.swift")]
+    assert _stub_partners(tmp_path, [_stub("int")], edges, written={}, targets=["gone.swift"]) == []
+
+
+def test_stub_user_partners_leaves_out_targets_and_files_that_are_not_scanned(tmp_path: Path) -> None:
+    written = {"d.swift": "Int Float Double Long Short Byte\n", "f.swift": "x = 1\n", "g.swift": "x = 1\n"}
+    owners = {"int": "a", "float": "b", "double": "c", "long": "e", "short": "f", "byte": "g"}
+    nodes = [_stub(name) for name in owners]
+    edges = [_ref(f"{owner}_swift_{owner}", name, f"{owner}.swift") for name, owner in owners.items()]
+    # a is a target, b is absent, c is excluded, e is not a code file, f has no
+    # identity; g is the one real partner.
+    assert _stub_partners(
+        tmp_path, nodes, edges, written=written, targets=["d.swift", "a.swift"],
+        absent=("b.swift",), excluded=("c.swift",), unplaced=("f.swift",),
+    ) == ["g.swift"]

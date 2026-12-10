@@ -3050,9 +3050,10 @@ def merge_raw_extraction(
       with the ``_abs_identity`` third-form fallback (#2012), and "replace" wins
       over a contradictory "delete" of a re-extracted source (#1796);
     - everything else — nodes/edges/hyperedges owned by unchanged files — is
-      carried forward unchanged, except, under ``code_rebuilt_in_full`` (every
-      code file was re-extracted this run), a sourceless AST stub that ``new``
-      does not emit and no surviving edge or hyperedge references: it is stale.
+      carried forward unchanged, except a sourceless AST stub that ``new`` does
+      not emit and no surviving edge or hyperedge references: it is stale. A
+      stub no stored edge named (already isolated) is kept unless
+      ``code_rebuilt_in_full`` says every code file was re-extracted this run.
 
     Survivors are PREPENDED to ``new``'s lists (existing-first), so the caller's
     ``dedupe_nodes`` last-writer-wins keeps fresh attributes for re-extracted
@@ -3165,23 +3166,30 @@ def merge_raw_extraction(
     carried_nodes = [n for n in existing_nodes if not _dropped(n)]
     carried_edges: list = [e for e in existing_edges if not _dropped(e)]
     carried_hyper: list = [he for he in existing_hyperedges if not _dropped(he)]
-    if code_rebuilt_in_full:
-        # Every code file was re-extracted, so a stored stub the fresh chunk
-        # neither emits nor needs lost its last reference: a full build would
-        # not hold it. One a carried edge still names stays.
-        needed: set = {n.get("id") for n in new.get("nodes", []) if isinstance(n, dict)}
-        needed.update(
-            e.get(k) for e in [*carried_edges, *new.get("edges", [])] if isinstance(e, dict)
-            for k in ("source", "target")
-        )
-        needed.update(
-            m for he in [*carried_hyper, *(new.get("hyperedges") or [])] if isinstance(he, dict)
-            for m in (he.get("nodes") or []) if _hashable(m)
-        )
-        carried_nodes = [
-            n for n in carried_nodes
-            if n.get("source_file") or not _is_ast_tier(n) or n.get("id") in needed
-        ]
+    # A stored sourceless AST stub the fresh chunk neither emits nor needs lost
+    # its last reference: a full build would not hold it, as build_merge's orphan
+    # sweep also decides. One a carried edge still names stays. Without
+    # ``code_rebuilt_in_full`` only a stub some stored edge named is swept: an
+    # isolated one was not stranded by this run (#4399); after a full code
+    # re-extraction every unneeded stub is stale, however long it was isolated.
+    needed: set = {n.get("id") for n in new.get("nodes", []) if isinstance(n, dict)}
+    needed.update(
+        e.get(k) for e in [*carried_edges, *new.get("edges", [])] if isinstance(e, dict)
+        for k in ("source", "target")
+    )
+    needed.update(
+        m for he in [*carried_hyper, *(new.get("hyperedges") or [])] if isinstance(he, dict)
+        for m in (he.get("nodes") or []) if _hashable(m)
+    )
+    if not code_rebuilt_in_full:
+        stored_linked = {
+            e.get(k) for e in existing_edges if isinstance(e, dict) for k in ("source", "target")
+        }
+        needed.update(n.get("id") for n in carried_nodes if n.get("id") not in stored_linked)
+    carried_nodes = [
+        n for n in carried_nodes
+        if n.get("source_file") or not _is_ast_tier(n) or n.get("id") in needed
+    ]
     # Marked iff the fresh records and every carried stored one hold. A carried
     # node the fresh chunk re-emits counts as fresh: the caller's dedupe_nodes
     # keeps the last record of an id, which is the fresh one.
