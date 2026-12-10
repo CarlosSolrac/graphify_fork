@@ -1885,8 +1885,16 @@ def _reconcile_existing_graph(
     deleted_source_identities: set[str],
     is_ignored_always: Callable[[Path], bool] | None = None,
     is_ignored_full: Callable[[Path], bool] | None = None,
+    code_rebuilt_in_full: bool = False,
 ) -> tuple[dict, dict]:
     """Merge fresh extraction with preserved graph entries and evict stale sources.
+
+    ``full_rebuild`` marks an explicit full update. ``code_rebuilt_in_full``
+    says only that every code file was re-extracted, as in the pre-salt-id
+    fallback of a hook run: a stored sourceless AST node that ``result`` does
+    not re-emit and no surviving edge or hyperedge references is stale, and
+    Markdown links are reconciled for every file, as on a full rebuild, while
+    eviction keeps the incremental rules below.
 
     ``is_ignored_always``/``is_ignored_full`` (#2495) report whether a LIVE
     ignore rule matches a path, mirroring the detect() call that produced
@@ -2274,7 +2282,7 @@ def _reconcile_existing_graph(
             preserved_nodes,
             code_files,
             extract_targets,
-            full_rebuild,
+            full_rebuild or code_rebuilt_in_full,
             project_root,
             source_paths,
         )
@@ -2315,6 +2323,9 @@ def _reconcile_existing_graph(
         # referenced it is deleted or rewritten it was left behind with no
         # edges. Drop it only when it lost its edges in this run; a node that
         # was already edgeless is what a full build emits too, so it stays.
+        # After every code file was re-extracted (code_rebuilt_in_full), a
+        # stored stub nothing surviving references is stale either way: a raw
+        # merge may have carried it isolated (#5726).
         previously_referenced = {
             endpoint
             for edge in existing.get("links", existing.get("edges", []))
@@ -2329,7 +2340,7 @@ def _reconcile_existing_graph(
                 or (
                     not node.get("source_file")
                     and _is_ast_tier(node)
-                    and node["id"] in previously_referenced
+                    and (code_rebuilt_in_full or node["id"] in previously_referenced)
                 )
             )
         ]
@@ -3616,8 +3627,14 @@ def _rebuild_code_inner(
 
         # An incremental run guards Python package aliases with the pre-salt
         # ids of unchanged files' stored nodes. A graph written before they
-        # were recorded cannot tell a salted id from an unsalted one, so it is
-        # rebuilt in full once. The parse is reused for the resolution context.
+        # were recorded cannot tell a salted id from an unsalted one, so all
+        # code is re-extracted once (changed_paths becomes None) and parsed
+        # again rather than replayed from the AST cache. The caller's own
+        # choice (explicit_full) still decides eviction: a hook run must not
+        # turn on the .gitignore eviction of a full update (#1795/#2495).
+        # The parse is reused for the resolution context.
+        explicit_full: bool = changed_paths is None
+        pre_salt_fallback: bool = False
         stored_graph: dict | None = None
         if changed_paths is not None and existing_graph.exists():
             try:
@@ -3635,6 +3652,7 @@ def _rebuild_code_inner(
                 )
                 changed_paths = None
                 stored_graph = None
+                pre_salt_fallback = True
 
         if changed_paths is not None:
             code_set = {Path(os.path.abspath(p)) for p in code_files}
@@ -3959,7 +3977,7 @@ def _rebuild_code_inner(
             resolution_context_edges=resolution_context_edges or None,
             resolution_context_stub_ids=resolution_context_stub_ids or None,
             resolution_context_bare_stub_ids=resolution_context_bare_stub_ids or None,
-            refresh_paths=neighbour_partners or None,
+            refresh_paths=(extract_targets if pre_salt_fallback else neighbour_partners) or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,
@@ -4026,7 +4044,7 @@ def _rebuild_code_inner(
             the gate compares against the outputs too, so it cannot vouch for a
             graph that was half written.
             """
-            _write_build_state(out, _build_state_now, full_clean=changed_paths is None)
+            _write_build_state(out, _build_state_now, full_clean=explicit_full)
 
         # Preserve semantic nodes/edges from a previous full run.
         # AST-only rebuild replaces nodes for changed files; everything else is kept.
@@ -4045,7 +4063,8 @@ def _rebuild_code_inner(
                 watch_root=watch_root,
                 code_files=code_files,
                 extract_targets=extract_targets,
-                full_rebuild=changed_paths is None,
+                full_rebuild=explicit_full,
+                code_rebuilt_in_full=changed_paths is None,
                 deleted_paths=deleted_paths,
                 deleted_source_identities=deleted_source_identities,
                 is_ignored_always=_ignored_always,

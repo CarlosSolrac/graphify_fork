@@ -794,6 +794,132 @@ def test_fallback_records_stub_pre_salt_ids_for_the_next_run(tmp_path: Path, com
     assert _shape(incremental) == _shape(full)
 
 
+# (files of the first run, files the second run adds). The first run caches how
+# b.py's import resolved while its target did not exist yet.
+_STALE_CACHE_CASES = {
+    "package-init": (
+        {"b.py": "from pkg.mod import f\n\ndef g():\n    return f()\n"},
+        {"pkg/mod/__init__.py": "def f():\n    return 1\n"},
+    ),
+    "base-class": (
+        {"b.py": "from a import A\n\nclass B(A): ...\n"},
+        {"a.py": "class A: ...\n"},
+    ),
+}
+
+
+@pytest.mark.parametrize("command", sorted(_FALLBACK_COMMANDS))
+@pytest.mark.parametrize("case", sorted(_STALE_CACHE_CASES))
+def test_fallback_reparses_files_the_ast_cache_holds(tmp_path: Path, case: str, command: str) -> None:
+    # The fallback is a full build: an unchanged file's AST cache entry replays
+    # how its imports resolved before the change, so it is parsed again. The
+    # full build below starts from a cold cache.
+    before, after = _STALE_CACHE_CASES[case]
+    args = _FALLBACK_COMMANDS[command]
+
+    incremental = tmp_path / "incremental"
+    _write(incremental, before)
+    _run_args(incremental, *args)
+    _strip_pre_salt_ids(incremental)
+    _write(incremental, after)
+    assert _FALLBACK_MESSAGES[command] in _run_args(incremental, *args)
+
+    full = tmp_path / "full"
+    _write(full, {**before, **after})
+    _run_args(full, *args)
+
+    assert _shape(incremental) == _shape(full)
+    assert _marked(incremental)
+
+
+def test_watch_fallback_keeps_a_gitignored_tree_on_the_hook_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The fallback widens what a hook run extracts, not what it may evict: the
+    # .gitignore-driven eviction stays reserved for an explicit full update
+    # (#1795/#2495), as in tests/test_watch.py::test_gitignore_eviction_gated_on_full_rebuild.
+    from graphify.watch import _rebuild_code
+
+    def sources() -> set[str | None]:
+        return {n.get("source_file") for n in _graph(tmp_path)["nodes"]}
+
+    _write(tmp_path, {"app.py": "def handle():\n    return 1\n",
+                      "generated/gen.py": "def generated():\n    return 2\n"})
+    assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
+    _strip_pre_salt_ids(tmp_path)
+    _write(tmp_path, {".gitignore": "generated/\n", "app.py": "def handle():\n    return 3\n"})
+    capsys.readouterr()
+
+    assert _rebuild_code(
+        tmp_path, changed_paths=[tmp_path / "app.py"], no_cluster=True, acquire_lock=False
+    ) is True
+
+    out = capsys.readouterr().out
+    assert "graph.json predates pre-salt id records; rebuilding the full code graph." in out
+    assert "fail-closed: kept" in out
+    assert "generated/gen.py" in sources()
+    # The kept node predates the records, so the graph stays unmarked.
+    assert not _marked(tmp_path)
+
+    # An explicit full update purges the gitignored tree and marks the graph.
+    assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
+    assert "generated/gen.py" not in sources()
+    assert _marked(tmp_path)
+
+
+@pytest.mark.parametrize("command", sorted(_FALLBACK_COMMANDS))
+def test_fallback_marks_nodes_named_after_unscanned_sources(tmp_path: Path, command: str) -> None:
+    # `import('left-pad')` leaves an AST node whose source_file `left-pad` is no
+    # scanned file. The fallback re-emits it, so it vouches for its record and
+    # the next run stays incremental.
+    args = _FALLBACK_COMMANDS[command]
+    _write(tmp_path, {
+        "app.py": _APP,
+        "a.js": "export async function load() {\n  const m = await import('left-pad');\n  return m;\n}\n",
+    })
+    _run_args(tmp_path, *args)
+    assert "left-pad" in {n.get("source_file") for n in _graph(tmp_path)["nodes"]}
+    _strip_pre_salt_ids(tmp_path)
+
+    _write(tmp_path, {"app.py": f"{_APP}# 1\n"})
+    assert _FALLBACK_MESSAGES[command] in _run_args(tmp_path, *args)
+    assert _marked(tmp_path)
+
+    _write(tmp_path, {"app.py": f"{_APP}# 2\n"})
+    assert _FALLBACK_MESSAGES[command] not in _run_args(tmp_path, *args)
+    assert _marked(tmp_path)
+
+
+@pytest.mark.parametrize("command", ["extract", "extract-clustered"])
+def test_fallback_drops_a_stale_stub_the_raw_merge_carried(tmp_path: Path, command: str) -> None:
+    # The raw `extract --no-cluster` merge keeps a stub whose last reference was
+    # edited away (#5726), so it lingers isolated, and a later clustered merge
+    # spares it as an isolate it did not strand. The fallback rebuilds all code,
+    # so the stub is stale: it is dropped and does not keep the graph unmarked.
+    raw = _FALLBACK_COMMANDS["extract"]
+    args = _FALLBACK_COMMANDS[command]
+    incremental = tmp_path / "incremental"
+    _write(incremental, {"app.py": _APP, "g.py": "def g(x: Config): ...\n"})
+    _run_args(incremental, *raw)
+    stubs = _sourceless(incremental)
+    _write(incremental, {"g.py": "def g(x): ...\n"})
+    _run_args(incremental, *raw)
+    assert stubs and _sourceless(incremental) == stubs
+    _strip_pre_salt_ids(incremental)
+
+    _write(incremental, {"app.py": f"{_APP}# 1\n"})
+    assert _FALLBACK_MESSAGES[command] in _run_args(incremental, *args)
+
+    full = tmp_path / "full"
+    _write(full, {"app.py": f"{_APP}# 1\n", "g.py": "def g(x): ...\n"})
+    _run_args(full, *args)
+    assert _shape(incremental) == _shape(full)
+    assert _marked(incremental)
+
+    _write(incremental, {"app.py": f"{_APP}# 2\n"})
+    assert _FALLBACK_MESSAGES[command] not in _run_args(incremental, *args)
+
+
 def test_update_no_cluster_falls_back_and_marks(tmp_path: Path) -> None:
     raw = ("update", ".", "--no-cluster")
     _write(tmp_path, {"app.py": _APP})
@@ -1063,10 +1189,21 @@ _MERGE_CASES: dict[str, tuple[list[dict], list[dict], bool, dict, bool, bool]] =
         True, True,
     ),
     # A stub the fresh pass no longer emits: build_merge sweeps it as an
-    # orphan, the raw merge carries it.
+    # orphan, the raw merge carries it (#5726). Outside the fallback the merge
+    # cannot tell a stale stub from one an unchanged file still needs, so the
+    # raw result stays unmarked; _FALLBACK_MERGE_CASES drops it.
     "unmarked-stored-dropped-stub": (
         [_ast_fn("app_main", "app.py"), _ast_stub("int")], [_ref("app_main", "int", "app.py")], False,
         _chunk([_ast_fn("app_main", "app.py")], marked=True), True, False,
+    ),
+    # A node named after no scanned file, such as the placeholder of
+    # `import('left-pad')`: app.py's re-extract emits it again, and its fresh
+    # record replaces the stored one.
+    "unmarked-stored-re-emitted-unscanned-source": (
+        [_ast_fn("app_main", "app.py"), _ast_fn("left_pad", "left-pad")], [], False,
+        {**_chunk([_ast_fn("app_main", "app.py"), _ast_fn("left_pad", "left-pad")], marked=True),
+         "extracted_sources": ["app.py"]},
+        True, True,
     ),
 }
 
@@ -1092,6 +1229,90 @@ def test_merge_marks_only_when_stored_and_fresh_records_hold(
     else:
         marked = records_pre_salt_ids(merge_raw_extraction(new, graph_path, root=tmp_path).get("graph"))
         assert marked is after_raw
+
+
+# The fallback rebuilds every code file (code_rebuilt_in_full): (stored nodes,
+# stored edges, new chunk, sourceless ids kept, marked). The stored graph is
+# unmarked; both merges give the same answer.
+_FALLBACK_MERGE_CASES: dict[str, tuple[list[dict], list[dict], dict, set[str], bool]] = {
+    # The stored graph still links the stub, but from a file the fallback re-extracted.
+    "stale-stub": (
+        [_ast_fn("app_main", "app.py"), _ast_stub("int")], [_ref("app_main", "int", "app.py")],
+        _chunk([_ast_fn("app_main", "app.py")], marked=True), set(), True,
+    ),
+    # Left isolated by an earlier raw merge.
+    "isolated-stale-stub": (
+        [_ast_fn("app_main", "app.py"), _ast_stub("int")], [],
+        _chunk([_ast_fn("app_main", "app.py")], marked=True), set(), True,
+    ),
+    "re-emitted-stub": (
+        [_ast_fn("app_main", "app.py"), _ast_stub("int")], [_ref("app_main", "int", "app.py")],
+        _chunk([_ast_fn("app_main", "app.py"), _ast_stub("int")],
+               [_ref("app_main", "int", "app.py")], marked=True),
+        {"int"}, True,
+    ),
+    # A semantic edge still names the stub: it is kept, and nothing vouches for it.
+    "stub-a-semantic-edge-references": (
+        [_ast_fn("app_main", "app.py"), _ast_stub("int"), _semantic("readme", "README.md")],
+        [{**_ref("readme", "int", "README.md"), "_origin": "semantic"}],
+        _chunk([_ast_fn("app_main", "app.py")], marked=True), {"int"}, False,
+    ),
+    # A fresh hyperedge names the stub, so it is still needed.
+    "stub-a-hyperedge-names": (
+        [_ast_fn("app_main", "app.py"), _ast_stub("int")], [],
+        {**_chunk([_ast_fn("app_main", "app.py")], marked=True),
+         "hyperedges": [{"id": "flow", "label": "flow", "nodes": ["app_main", "int"],
+                         "source_file": "app.py"}]},
+        {"int"}, False,
+    ),
+}
+
+
+@pytest.mark.parametrize("merge", ["build_merge", "merge_raw_extraction"])
+@pytest.mark.parametrize("case", sorted(_FALLBACK_MERGE_CASES))
+def test_fallback_merge_drops_stale_stubs(tmp_path: Path, case: str, merge: str) -> None:
+    from graphify.build import build_merge, merge_raw_extraction
+    from graphify.export import records_pre_salt_ids
+
+    nodes, edges, new, kept, expected = _FALLBACK_MERGE_CASES[case]
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps({
+        "graph": {}, "nodes": nodes, "links": edges, "hyperedges": [],
+    }), encoding="utf-8")
+
+    if merge == "build_merge":
+        graph = build_merge([new], graph_path=graph_path, root=tmp_path, code_rebuilt_in_full=True)
+        sourceless = {nid for nid, data in graph.nodes(data=True) if not data.get("source_file")}
+        marked = records_pre_salt_ids(graph.graph)
+    else:
+        merged = merge_raw_extraction(new, graph_path, root=tmp_path, code_rebuilt_in_full=True)
+        sourceless = {n["id"] for n in merged["nodes"] if not n.get("source_file")}
+        marked = records_pre_salt_ids(merged.get("graph"))
+
+    assert sourceless == kept
+    assert marked is expected
+
+
+def test_build_merge_takes_a_re_emitted_nodes_pre_salt_id_from_the_fresh_record(tmp_path: Path) -> None:
+    # The stored `left_pad` survives the rebind (its source is no re-extracted
+    # file), and build() lays the fresh record over it: a stale stored
+    # pre_salt_id must not outlive the fresh record that vouches for the node.
+    from graphify.build import build_merge
+    from graphify.export import records_pre_salt_ids
+
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps({
+        "graph": {},
+        "nodes": [_ast_fn("app_main", "app.py"), {**_ast_fn("left_pad", "left-pad"), "pre_salt_id": "x"}],
+        "links": [], "hyperedges": [],
+    }), encoding="utf-8")
+    new = {**_chunk([_ast_fn("app_main", "app.py"), _ast_fn("left_pad", "left-pad")], marked=True),
+           "extracted_sources": ["app.py"]}
+
+    graph = build_merge([new], graph_path=graph_path, root=tmp_path)
+
+    assert "pre_salt_id" not in graph.nodes["left_pad"]
+    assert records_pre_salt_ids(graph.graph)
 
 
 @pytest.mark.parametrize("marked", [False, True])
@@ -1153,3 +1374,94 @@ def test_reconcile_marks_only_when_stored_and_fresh_records_hold(tmp_path: Path,
     )
 
     assert records_pre_salt_ids(result.get("graph")) is expected
+
+
+@pytest.mark.parametrize("code_rebuilt_in_full", [False, True])
+def test_reconcile_after_rebuilding_all_code_drops_stale_stubs(
+    tmp_path: Path, code_rebuilt_in_full: bool,
+) -> None:
+    # The watch fallback re-extracts every code file but keeps a hook run's
+    # incremental eviction rules (full_rebuild=False). A stored sourceless stub
+    # it did not re-emit is stale then, as on a full rebuild.
+    from graphify.export import records_pre_salt_ids
+    from graphify.watch import _reconcile_existing_graph
+
+    _write(tmp_path, {"app.py": _APP, "lib.py": "def f():\n    return 1\n"})
+    code_files = [tmp_path / "app.py", tmp_path / "lib.py"]
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(tmp_path), encoding="utf-8")
+    graph = out / "graph.json"
+    graph.write_text(json.dumps({
+        "graph": {},
+        "nodes": [_ast_fn("app_main", "app.py"), _ast_fn("lib_f", "lib.py"), _ast_stub("int")],
+        "links": [], "hyperedges": [],
+    }), encoding="utf-8")
+    fresh = _chunk([_ast_fn("app_main", "app.py"), _ast_fn("lib_f", "lib.py")], marked=True)
+
+    result, _ = _reconcile_existing_graph(
+        graph, fresh, out=out, project_root=tmp_path, watch_root=tmp_path,
+        code_files=code_files, extract_targets=code_files, full_rebuild=False,
+        code_rebuilt_in_full=code_rebuilt_in_full,
+        deleted_paths=set(), deleted_source_identities=set(),
+    )
+
+    assert ("int" in {n["id"] for n in result["nodes"]}) is not code_rebuilt_in_full
+    assert records_pre_salt_ids(result.get("graph")) is code_rebuilt_in_full
+
+
+def test_reconcile_after_rebuilding_all_code_keeps_stubs_semantic_links_name(tmp_path: Path) -> None:
+    # A stored stub a semantic edge or hyperedge still names is not stale: it
+    # stays with them, as in the CLI merges, and nothing vouches for it.
+    from graphify.export import records_pre_salt_ids
+    from graphify.watch import _reconcile_existing_graph
+
+    _write(tmp_path, {"app.py": _APP, "lib.py": "def f():\n    return 1\n", "README.md": "# Readme\n"})
+    code_files = [tmp_path / "app.py", tmp_path / "lib.py"]
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(tmp_path), encoding="utf-8")
+    graph = out / "graph.json"
+    hyperedge = {"id": "flow", "label": "flow", "nodes": ["readme", "int"], "source_file": "README.md"}
+    graph.write_text(json.dumps({
+        "graph": {},
+        "nodes": [_ast_fn("app_main", "app.py"), _ast_fn("lib_f", "lib.py"), _ast_stub("int"),
+                  _semantic("readme", "README.md")],
+        "links": [{**_ref("readme", "int", "README.md"), "_origin": "semantic"}],
+        "hyperedges": [hyperedge],
+    }), encoding="utf-8")
+    fresh = _chunk([_ast_fn("app_main", "app.py"), _ast_fn("lib_f", "lib.py")], marked=True)
+
+    result, _ = _reconcile_existing_graph(
+        graph, fresh, out=out, project_root=tmp_path, watch_root=tmp_path,
+        code_files=code_files, extract_targets=code_files, full_rebuild=False,
+        code_rebuilt_in_full=True, deleted_paths=set(), deleted_source_identities=set(),
+    )
+
+    assert "int" in {n["id"] for n in result["nodes"]}
+    assert ("readme", "int") in {(e["source"], e["target"]) for e in result["edges"]}
+    assert "flow" in {h.get("id") for h in result["hyperedges"]}
+    assert not records_pre_salt_ids(result.get("graph"))
+
+
+def test_watch_fallback_keeps_stubs_a_preserved_file_references(tmp_path: Path) -> None:
+    # gen.py leaves the corpus (gitignored) but is kept fail-closed on the hook
+    # path, so the stub it references and its edge to it stay too.
+    from graphify.watch import _rebuild_code
+
+    _write(tmp_path, {"app.py": "def handle():\n    return 1\n",
+                      "generated/gen.py": "def generated(x: Config):\n    return 2\n"})
+    assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
+    before = _shape(tmp_path)
+    assert "config" in before[0]
+    _strip_pre_salt_ids(tmp_path)
+    _write(tmp_path, {".gitignore": "generated/\n", "app.py": "def handle():\n    return 3\n"})
+
+    assert _rebuild_code(
+        tmp_path, changed_paths=[tmp_path / "app.py"], no_cluster=True, acquire_lock=False
+    ) is True
+
+    nodes, edges = _shape(tmp_path)
+    assert "config" in nodes
+    assert {edge for edge in before[1] if edge[1] == "config"} <= edges
+    assert not _marked(tmp_path)

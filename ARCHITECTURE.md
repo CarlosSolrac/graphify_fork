@@ -96,7 +96,10 @@ as the Python package-import repoint, read it from unchanged files' stored
 nodes instead of their salted IDs. The `pre_salt_ids` flag in `graph.json`'s
 graph metadata says every AST node was written with these records. Without it,
 an incremental `update` or `extract` that has code to re-extract rebuilds the
-code graph in full once.
+code graph in full once. It parses every code file again rather than replaying
+the AST cache, and drops stored source-less stubs the rebuild no longer emits,
+as a full build would. It keeps the run's own eviction rules, so a hook run still preserves
+a `.gitignore`d tree.
 
 When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other

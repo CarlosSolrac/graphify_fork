@@ -5310,7 +5310,9 @@ def dispatch_command(cmd: str) -> None:
         # The incremental AST pass guards Python package aliases with the
         # unchanged files' pre-salt ids. A graph written before they were
         # recorded cannot tell a salted id from an unsalted one, so all code is
-        # re-extracted once, without stale context.
+        # re-extracted once, without stale context, and parsed again: an
+        # unchanged file's AST cache entry replays how its imports resolved
+        # before the change. The merge keeps its incremental prune rules.
         _pre_salt_fallback = (
             saved_graph is not None and not _refresh_js_resolution and not _stored_pre_salt_ids
         )
@@ -5330,6 +5332,8 @@ def dispatch_command(cmd: str) -> None:
                 ast_kwargs["max_workers"] = cli_max_workers
             if _refresh_js_resolution or force:
                 ast_kwargs["refresh_astro_cache"] = True
+            if _pre_salt_fallback:
+                ast_kwargs["refresh_paths"] = list(code_files)
             # #2437/#2438 (the `graphify update` twin of watch's #2406 fix): an
             # incremental re-scan extracts only the changed code files, so the
             # cross-file resolvers cannot see a callee living in an unchanged
@@ -6100,6 +6104,7 @@ def dispatch_command(cmd: str) -> None:
                         graph_path=existing_graph_path,
                         prune_sources=_raw_prune_sources or None,
                         root=target,
+                        code_rebuilt_in_full=_pre_salt_fallback,
                     )
                 except RuntimeError as exc:
                     # Existing graph present but unparseable: refuse to
@@ -6266,6 +6271,7 @@ def dispatch_command(cmd: str) -> None:
                     dedup=not no_dedup,
                     dedup_llm_backend=dedup_backend,
                     root=target,
+                    code_rebuilt_in_full=_pre_salt_fallback,
                 )
                 _shrink = _handle_unverified_semantic_shrink(
                     G.graph.get("_unverified_semantic_shrink") if hasattr(G, "graph") else None,

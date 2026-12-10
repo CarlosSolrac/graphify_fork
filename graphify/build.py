@@ -80,19 +80,20 @@ def _unvouched_stored_ids(stored_marked: bool, carried_nodes: list, fresh_chunks
     """Ids of carried stored AST nodes whose ``pre_salt_id`` records nothing vouches for.
 
     Empty when the stored graph is marked. Otherwise every carried AST-tier
-    node, except a sourceless stub a fresh chunk re-emits: the merge takes that
-    stub's ``pre_salt_id`` from the fresh record.
+    node, except one whose id a fresh chunk's AST node re-emits: the merge
+    takes that node's ``pre_salt_id`` from the fresh record. Such a node is a
+    sourceless stub, or one named after a file no scan covers (the placeholder
+    of an unresolved ``import('left-pad')``), which no re-extraction replaces.
     """
     if stored_marked:
         return set()
-    fresh_stubs = {
+    fresh_ids = {
         n.get("id") for chunk in fresh_chunks for n in chunk.get("nodes", [])
-        if isinstance(n, dict) and not n.get("source_file") and _is_ast_tier(n)
+        if isinstance(n, dict) and _is_ast_tier(n)
     }
     return {
         n.get("id") for n in carried_nodes
-        if isinstance(n, dict) and _is_ast_tier(n)
-        and (n.get("source_file") or n.get("id") not in fresh_stubs)
+        if isinstance(n, dict) and _is_ast_tier(n) and n.get("id") not in fresh_ids
     }
 
 
@@ -3029,6 +3030,7 @@ def merge_raw_extraction(
     root: "str | Path | None" = None,
     *,
     ast_sources: "Iterable[str | Path] | None" = None,
+    code_rebuilt_in_full: bool = False,
 ) -> dict:
     """Merge the existing raw graph.json forward into a fresh raw extraction
     (the ``extract --no-cluster`` incremental path, #2169).
@@ -3048,7 +3050,9 @@ def merge_raw_extraction(
       with the ``_abs_identity`` third-form fallback (#2012), and "replace" wins
       over a contradictory "delete" of a re-extracted source (#1796);
     - everything else — nodes/edges/hyperedges owned by unchanged files — is
-      carried forward unchanged.
+      carried forward unchanged, except, under ``code_rebuilt_in_full`` (every
+      code file was re-extracted this run), a sourceless AST stub that ``new``
+      does not emit and no surviving edge or hyperedge references: it is stale.
 
     Survivors are PREPENDED to ``new``'s lists (existing-first), so the caller's
     ``dedupe_nodes`` last-writer-wins keeps fresh attributes for re-extracted
@@ -3056,7 +3060,7 @@ def merge_raw_extraction(
     (replaced sources' edges were already dropped above). ``new``'s ``graph``
     metadata keeps the ``pre_salt_ids`` marker only when ``new`` vouches for its
     records (:func:`vouches_for_pre_salt_ids`) and the existing graph is marked
-    or carries no AST node but a stub ``new`` re-emits; it gains the marker when
+    or carries no AST node but one ``new`` re-emits; it gains the marker when
     both hold. Token counters and every other key of ``new`` are left
     untouched. Returns ``new``, mutated in
     place. Raises RuntimeError (via :func:`_load_existing_graph`) when the
@@ -3159,16 +3163,34 @@ def merge_raw_extraction(
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
     carried_nodes = [n for n in existing_nodes if not _dropped(n)]
+    carried_edges: list = [e for e in existing_edges if not _dropped(e)]
+    carried_hyper: list = [he for he in existing_hyperedges if not _dropped(he)]
+    if code_rebuilt_in_full:
+        # Every code file was re-extracted, so a stored stub the fresh chunk
+        # neither emits nor needs lost its last reference: a full build would
+        # not hold it. One a carried edge still names stays.
+        needed: set = {n.get("id") for n in new.get("nodes", []) if isinstance(n, dict)}
+        needed.update(
+            e.get(k) for e in [*carried_edges, *new.get("edges", [])] if isinstance(e, dict)
+            for k in ("source", "target")
+        )
+        needed.update(
+            m for he in [*carried_hyper, *(new.get("hyperedges") or [])] if isinstance(he, dict)
+            for m in (he.get("nodes") or []) if _hashable(m)
+        )
+        carried_nodes = [
+            n for n in carried_nodes
+            if n.get("source_file") or not _is_ast_tier(n) or n.get("id") in needed
+        ]
     # Marked iff the fresh records and every carried stored one hold. A carried
-    # stub the fresh chunk re-emits counts as fresh: the caller's dedupe_nodes
+    # node the fresh chunk re-emits counts as fresh: the caller's dedupe_nodes
     # keeps the last record of an id, which is the fresh one.
     holds = fresh_holds and not _unvouched_stored_ids(stored_marked, carried_nodes, [new])
     graph_metadata = new.setdefault("graph", {}) if holds else new.get("graph")
     if isinstance(graph_metadata, dict):
         _set_pre_salt_ids_marker(graph_metadata, holds)
     new["nodes"] = carried_nodes + list(new.get("nodes", []))
-    new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
-    carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
+    new["edges"] = carried_edges + list(new.get("edges", []))
     if carried_hyper or new.get("hyperedges"):
         new["hyperedges"] = carried_hyper + list(new.get("hyperedges", []))
     if unverified_semantic_shrink:
@@ -3186,6 +3208,7 @@ def build_merge(
     dedup_llm_backend: str | None = None,
     root: str | Path | None = None,
     ast_sources: "Iterable[str | Path] | None" = None,
+    code_rebuilt_in_full: bool = False,
 ) -> nx.Graph:
     """Load existing graph.json and return it merged with ``new_chunks``.
 
@@ -3209,9 +3232,13 @@ def build_merge(
     graph undirected (#2342). Falls back to False when there is no existing
     graph to inherit from. An explicit True/False always overrides the on-disk
     flag.
+    code_rebuilt_in_full: every code file was re-extracted this run. A stored
+    sourceless AST stub the new chunks do not emit is stale then, so the
+    orphan sweep collects it once it is isolated, even if the stored graph
+    already held it isolated.
     The result carries the ``pre_salt_ids`` marker iff every new chunk vouches
     for its records (:func:`vouches_for_pre_salt_ids`) and the existing graph is
-    marked or leaves no AST node in the result but a stub a new chunk re-emits.
+    marked or leaves no AST node in the result but one a new chunk re-emits.
     """
     # Iterated more than once below (source sets, the hyperedge carry, the
     # build itself), so a one-shot iterator must be materialised first.
@@ -3293,6 +3320,19 @@ def build_merge(
         nid for ch in new_chunks
         for nid in _isolated_sourceless(ch.get("nodes", []), ch.get("edges", []))
     }
+    if code_rebuilt_in_full:
+        # After every code file was re-extracted, a stored stub the new chunks
+        # do not emit is stale however long it has been isolated: a raw merge
+        # may have carried it (#5726). The new chunks' own isolates stay spared.
+        _fresh_ids: set = {
+            n.get("id") for ch in new_chunks for n in ch.get("nodes", [])
+            if isinstance(n, dict) and _hashable(n.get("id"))
+        }
+        _stored_ast_ids: set = {
+            n.get("id") for n in existing_nodes
+            if isinstance(n, dict) and _hashable(n.get("id")) and _is_ast_tier(n)
+        }
+        _spare_isolated -= _stored_ast_ids - _fresh_ids
 
     # #3203: Check for unverified semantic shrink on re-extracted sources.
     # An existing source with prior semantic nodes (> 1) that produces strictly
@@ -3453,20 +3493,23 @@ def build_merge(
 
     # A sourceless stub has no source_file to be replaced by, so a stub the AST
     # pass re-emitted meets its stored record in entity dedup, which keeps one
-    # record whole and gap-fills nothing between sourceless ones (#1178). Only
-    # the AST pass records pre_salt_id, on the ids it salts: its fresh record
-    # decides it, so a graph written after this run neither lacks it on a stub
-    # the pass salted nor keeps a stale one. Every other attribute is untouched.
+    # record whole and gap-fills nothing between sourceless ones (#1178). A node
+    # named after a file no scan covers (an unresolved dynamic import's
+    # placeholder) is not replaced either, and build() lays the fresh record
+    # over it, keeping a stored attribute the fresh one lacks. Only the AST pass
+    # records pre_salt_id, on the ids it salts: its fresh record decides it, so
+    # a graph written after this run neither lacks it on a node the pass salted
+    # nor keeps a stale one. Every other attribute is untouched.
     fresh_pre_salt: dict[str, str | None] = {}
     for chunk in new_chunks:
         for n in chunk.get("nodes", []):
             nid = n.get("id") if isinstance(n, dict) else None
-            if isinstance(nid, str) and not n.get("source_file") and _is_ast_tier(n):
+            if isinstance(nid, str) and _is_ast_tier(n):
                 fresh_pre_salt[nid] = fresh_pre_salt.get(nid) or n.get("pre_salt_id")
     if fresh_pre_salt:
         def _with_fresh_pre_salt(n: dict) -> dict:
             nid = n.get("id")
-            if n.get("source_file") or not isinstance(nid, str) or nid not in fresh_pre_salt:
+            if not isinstance(nid, str) or nid not in fresh_pre_salt:
                 return n
             n = {k: v for k, v in n.items() if k != "pre_salt_id"}
             if fresh_pre_salt[nid] is not None:
