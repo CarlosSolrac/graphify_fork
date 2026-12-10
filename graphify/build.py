@@ -2746,7 +2746,6 @@ def build(
                     n["source_file"] = _norm_source_file(n["source_file"], _root)
                 if "definition_file" in n:
                     n["definition_file"] = _norm_source_file(n["definition_file"], _root)
-        _before_dedup = len(combined["nodes"])
         combined["nodes"], combined["edges"] = deduplicate_entities(
             combined["nodes"], combined["edges"], communities={},
             dedup_llm_backend=dedup_llm_backend, root=_root,
@@ -2756,7 +2755,12 @@ def build(
             protected_ids=protected_ids,
             remap_out=_dedup_remap,
         )
-        _dedup_collapsed = _before_dedup - len(combined["nodes"])
+        # Count merged-away ids, not records: several files emitting one id
+        # (the module node of a package they all import) compress to one
+        # record without losing a saved node, and must not arm the CLI's
+        # #3774 shrink check (Graphify-Labs/graphify#5975). Counting ids
+        # before minus after would let a collision rename cancel a real merge.
+        _dedup_collapsed = len(_dedup_remap)
     G = build_from_json(combined, directed=directed, root=_root, dedup=dedup)
     # The graph's pre_salt_id records are complete only if every AST chunk's are.
     _set_pre_salt_ids_marker(G.graph, all(vouches_for_pre_salt_ids(ext) for ext in extractions))

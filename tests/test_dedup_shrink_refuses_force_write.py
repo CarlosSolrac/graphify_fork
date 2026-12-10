@@ -212,3 +212,82 @@ def test_pruned_node_count_ignores_a_stub_created_this_run(tmp_path):
     assert "gone" not in G
     assert "fresh_stub" not in G
     assert G.graph.get("_pruned_node_count") == 1
+
+
+def test_same_id_records_do_not_count_as_a_dedup_shrink():
+    """Several files emit one module node, such as `import('woodaxe')`.
+    Compressing those same-id records loses no saved node, so the counter
+    stays unset and cannot arm the shrink guard (Graphify-Labs/graphify#5975)."""
+    from graphify.build import build
+
+    def _module(file):
+        return {
+            "id": "woodaxe", "label": "woodaxe", "file_type": "code",
+            "source_file": file, "source_location": "L1", "_origin": "ast",
+        }
+
+    G = build([
+        {"nodes": [_module("src/u1.ts")], "edges": [], "hyperedges": []},
+        {"nodes": [_module("src/u1.ts")], "edges": [], "hyperedges": []},
+    ])
+    assert G.number_of_nodes() == 1
+    assert "_dedup_collapsed" not in G.graph
+
+
+def test_incremental_extract_writes_when_a_changed_file_lost_a_symbol(tmp_path):
+    """#5975: two changed files import the same package and a third loses a
+    function. The run must write the smaller graph and exit 0, with no flag."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "u1.ts").write_text("export async function load1() { return await import('woodaxe'); }\n")
+    (src / "u2.ts").write_text("export async function load2() { return await import('woodaxe'); }\n")
+    (src / "c.ts").write_text(
+        "export function keep() { return 1; }\nexport function drop() { return 2; }\n"
+    )
+    env = {k: v for k, v in os.environ.items()
+           if k in {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TMPDIR", "LANG", "LC_ALL",
+                    "PYTHONDONTWRITEBYTECODE"}}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+
+    def run():
+        return subprocess.run(
+            [sys.executable, "-m", "graphify", "extract", str(tmp_path), "--code-only"],
+            cwd=tmp_path, env=env, capture_output=True, text=True,
+        )
+
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    graph_path = tmp_path / "graphify-out" / "graph.json"
+    assert "src_c_drop" in _node_ids(graph_path)
+    (src / "c.ts").write_text("export function keep() { return 1; }\n")
+    for name in ("u1.ts", "u2.ts"):
+        with (src / name).open("a") as fh:
+            fh.write("// touched\n")
+    second = run()
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "src_c_drop" not in _node_ids(graph_path)
+
+
+def test_a_collision_rename_does_not_hide_a_real_merge(tmp_path):
+    """A real merge of distinct ids still counts when dedup also renames a
+    colliding id in the same run (the extension rename `x.py` / `x.html`)."""
+    from graphify.build import build
+
+    def _doc(nid, label, source_file, loc):
+        return {"id": nid, "label": label, "file_type": "document",
+                "source_file": source_file, "source_location": loc, "_origin": "semantic"}
+
+    nodes = [
+        _doc("readme_decisions_a", "Decisions", "README.md", "L1"),
+        _doc("readme_decisions_b", "Decisions", "README.md", "L2"),
+        _doc("readme_overview", "Overview", "README.md", "L3"),
+        _doc("x", "X module", "x.py", "L1"),
+        _doc("x", "X page", "x.html", "L1"),
+    ]
+    G = build([{"nodes": nodes, "edges": [], "hyperedges": []}], root=str(tmp_path))
+    assert G.graph.get("_dedup_collapsed") == 1
