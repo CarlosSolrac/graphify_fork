@@ -200,7 +200,7 @@ def _stored(*files: str) -> tuple[list[dict], list[dict]]:
         owner = "fn_of_" + make_id(rel)  # not path-prefixed: only the stub is salted
         stub = make_id(rel) + "_int"
         nodes.append({"id": owner, "label": ".fn()", "source_file": rel})
-        nodes.append({"id": stub, "label": "Int", "source_file": ""})
+        nodes.append({"id": stub, "label": "Int", "source_file": "", "pre_salt_id": "int"})
         edges.append({"source": owner, "target": stub, "relation": "references", "source_file": rel})
     return nodes, edges
 
@@ -212,11 +212,16 @@ def test_salted_stub_holders_reads_the_owner_from_the_stubs_edges(tmp_path: Path
     nodes, edges = _stored("A.swift", "sub/B.swift")
     # A bare stub two files reference, a sourceless node whose id looks prefixed
     # but is referenced from another file, and a bare stub of a type whose own
-    # name starts like its file's path: none of them is salted.
+    # name starts like its file's path: none of them is salted. A hash-salted
+    # copy is salted, though its id does not end in its label's id.
     nodes += [
         {"id": "string", "label": "String", "source_file": ""},
         {"id": "a_swift_other", "label": "Other", "source_file": ""},
         {"id": "a_swift_widget", "label": "A_Swift_Widget", "source_file": ""},
+        {"id": "a_swift_long_1a2b3c", "label": "Long", "source_file": "", "pre_salt_id": "long"},
+        # Salted, but no single file it can be read off.
+        {"id": "a_swift_shared", "label": "Shared", "source_file": "", "pre_salt_id": "shared"},
+        {"id": "gone_swift_x", "label": "X", "source_file": "", "pre_salt_id": "x"},
     ]
     edges += [
         {"source": "fn_of_a_swift", "target": "string", "relation": "references",
@@ -227,12 +232,24 @@ def test_salted_stub_holders_reads_the_owner_from_the_stubs_edges(tmp_path: Path
          "source_file": "sub/B.swift"},
         {"source": "fn_of_a_swift", "target": "a_swift_widget", "relation": "references",
          "source_file": "A.swift"},
+        {"source": "fn_of_a_swift", "target": "a_swift_long_1a2b3c", "relation": "references",
+         "source_file": "A.swift"},
+        {"source": "fn_of_a_swift", "target": "a_swift_shared", "relation": "references",
+         "source_file": "A.swift"},
+        {"source": "fn_of_sub_b_swift", "target": "a_swift_shared", "relation": "references",
+         "source_file": "sub/B.swift"},
+        {"source": "fn_of_gone", "target": "gone_swift_x", "relation": "references",
+         "source_file": "gone.swift"},
     ]
+    known = _identity(root)
 
-    holders = _salted_stub_holders(nodes, edges, _identity(root), root)
+    holders = _salted_stub_holders(
+        nodes, edges, lambda source: None if source == "gone.swift" else known(source),
+    )
 
     assert holders == {
         "int": {(root / "A.swift").as_posix(), (root / "sub/B.swift").as_posix()},
+        "long": {(root / "A.swift").as_posix()},
     }
 
 
