@@ -370,9 +370,12 @@ def _id_collision_partners(
 
     Partners are found two ways: files with the same file-node id as a target
     (catches a newly added sibling), and files holding a salted node whose bare
-    id a target's or deleted file's salted node also carries. The second is
-    repeated until no new file joins, because a partner can collide with yet
-    another file on a different id.
+    id a target's or deleted file's salted node also carries. The bare id is
+    the node's ``pre_salt_id`` when recorded, else its id less the path prefix.
+    A salted sourceless stub counts too when its bare id is a sourced salted
+    node's (``z.swift``'s stub of a type ``Other`` against ``other.swift``'s
+    file node), in either direction. The second is repeated until no new file
+    joins, because a partner can collide with yet another file on a different id.
 
     A salted sourceless stub (``stored_edges`` given) needs no such partner
     while another unchanged file holds it: extract() is told the id is taken
@@ -403,13 +406,19 @@ def _id_collision_partners(
             corpus[absolute.as_posix()] = absolute
 
     # Salted nodes per stored source: (source identity, bare id). A source
-    # holds many nodes, so its salt prefix is derived once, not per node.
+    # holds many nodes, so its salt prefix is derived once, not per node. A
+    # recorded pre_salt_id is the bare id: a hash-salted id
+    # (``x_core_types_go_x_core_types_ec3e78``) keeps its suffix after the strip.
     salted: list[tuple[str, str]] = []
     prefixes: dict[str, str | None] = {}
     for node in stored_nodes:
         nid = node.get("id")
         source = identity(node.get("source_file") or "")
         if not isinstance(nid, str) or not source:
+            continue
+        pre_salt = node.get("pre_salt_id")
+        if isinstance(pre_salt, str) and pre_salt:
+            salted.append((source, pre_salt))
             continue
         if source not in prefixes:
             rel = _rel(source)
@@ -425,11 +434,13 @@ def _id_collision_partners(
         if rel is not None and _file_node_id(rel) in stems:
             group.add(key)
 
+    stub_held: list[tuple[str, str]] = []
     if stored_edges:
         changed = set(group)
         for bare, files in sorted(
             _salted_stub_holders(stored_nodes, stored_edges, identity).items()
         ):
+            stub_held.extend((f, bare) for f in files)
             if not files & changed:
                 continue
             others = sorted(f for f in files - changed if f in corpus)
@@ -438,7 +449,14 @@ def _id_collision_partners(
 
     while True:
         bare = {raw for source, raw in salted if source in group}
-        joined = {source for source, raw in salted if raw in bare and source not in group}
+        stub_bare = {raw for source, raw in stub_held if source in group}
+        joined = {
+            source for source, raw in salted
+            if (raw in bare or raw in stub_bare) and source not in group
+        }
+        # A salted stub sharing its bare id with a sourced node of the group:
+        # stub-to-stub sharers are left to the last-holder rule above.
+        joined |= {source for source, raw in stub_held if raw in bare and source not in group}
         if not joined:
             break
         group |= joined
@@ -1011,8 +1029,9 @@ def _incremental_partners(
 ) -> list[Path]:
     """Unchanged files an incremental run must re-extract along with ``targets``.
 
-    Chained widening: id-collision partners first, then the unchanged users of
-    a bare sourceless stub a target may now reference too, then the importers of any
+    Chained widening: the unchanged users of a bare sourceless stub a target may
+    now reference too first, then the id-collision partners of the targets and
+    those users together, then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
     waiting on a placeholder an added file may satisfy, then the JS/TS and
     Python importers whose import an added file now resolves or shadows
@@ -1022,10 +1041,10 @@ def _incremental_partners(
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
-    collision = _id_collision_partners(
-        targets, deleted, code_files, nodes, identity, root, exclude, edges,
-    )
     stub_users = _stub_user_partners(targets, code_files, nodes, edges, identity, exclude)
+    collision = _id_collision_partners(
+        targets + stub_users, deleted, code_files, nodes, identity, root, exclude, edges,
+    )
     collision += stub_users
     widened = targets + collision
     deleted_importers = _deleted_import_partners(
