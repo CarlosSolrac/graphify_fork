@@ -133,6 +133,39 @@ _CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
         },
         {"B.swift": "class B { func b() -> Int { return 2 } }\n// edited\n"},
     ),
+    # b.swift joins as the bare `Int` stub's other user; its file-node id `b`
+    # collides with b.py's, so b.py must join too or b.swift loses its salt.
+    "swift-stub-user-has-a-collision-partner": (
+        {
+            "a.swift": "func f() {}\n",
+            "b.swift": "func g(x: Int) {}\n",
+            "b.py": "def h():\n    return 1\n",
+        },
+        {"a.swift": "func f(y: Int) {}\n"},
+    ),
+    # other.swift joins as the last other holder of `Foo`; its file node `other`
+    # is salted against z.swift's stub of the type `Other`, so z.swift joins too.
+    "swift-file-node-collides-with-a-salted-stub": (
+        {
+            "main.swift": "func m() {}\n",
+            "b.swift": "func g(x: Int, y: Foo) {}\n",
+            "other.swift": "func o(y: Foo) {}\n",
+            "z.swift": "func zz(p: Other) {}\n",
+        },
+        {"main.swift": "func m(a: Int) {}\n"},
+    ),
+    # x.core/types.go and x/core/types.go share a salt prefix, so the second's
+    # salted id keeps a hash suffix; its pre_salt_id still groups the two.
+    "swift-stub-user-pulls-in-a-hash-salted-collision": (
+        {
+            "main.swift": "func m() {}\n",
+            "y/core/event.swift": "func e(x: Int) {}\n",
+            "y/core/event.go": "package core\n\ntype Event struct{}\n",
+            "x/core/types.go": "package core\n\ntype Event struct{}\n",
+            "x.core/types.go": "package core\n\ntype Event struct{}\n",
+        },
+        {"main.swift": "func m(a: Int) {}\n"},
+    ),
     # A type the project does not define, in languages whose built-ins are not stubs.
     "rust-edit-one-of-two": (
         {
