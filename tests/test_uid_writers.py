@@ -165,6 +165,19 @@ def test_no_cluster_prune_upgrades_a_graph_without_uids(tmp_path):
     _assert_uids(graph)
 
 
+def test_no_cluster_prune_without_a_root_gives_no_uid(tmp_path):
+    """No scan root, no uid key (D-t, D-w): the prune still drops, but upgrades nothing."""
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graphify-out" / "graph.json"
+    _legacy_graph(graph, ["keep", "drop"])
+    data = json.loads(graph.read_text(encoding="utf-8"))
+    data["nodes"][1]["source_file"] = "gone.py"
+    graph.write_text(json.dumps(data), encoding="utf-8")
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+    assert _uids(graph) == {"keep": None}
+
+
 def test_global_add_keeps_the_uids_it_reads_and_gives_none(tmp_path, monkeypatch):
     import graphify.global_graph as gg
 

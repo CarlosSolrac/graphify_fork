@@ -140,7 +140,7 @@ def _uid_legacy_stem_nodes():
     ]
 
 
-def test_a_graph_whose_nodes_all_carry_a_current_uid_is_left_as_it_is(tmp_path):
+def test_a_legacy_stem_graph_whose_nodes_all_carry_a_uid_is_left_as_it_is(tmp_path):
     """A uid on every node: the upgrade changes nothing, even where the
     heuristic reads an id as a short stem (that is only noted, D-s)."""
     data = {"nodes": _uid_legacy_stem_nodes(), "links": []}

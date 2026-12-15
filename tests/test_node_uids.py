@@ -241,8 +241,34 @@ def test_path_spellings_of_one_file_give_one_uid(tmp_path):
     assert uids == {_uid("README.md", "code", "a_run")}
 
 
-def test_a_file_outside_the_root_keeps_its_absolute_path(tmp_path):
+def test_a_file_outside_the_root_is_its_path_relative_to_the_root(tmp_path):
     outside = (tmp_path.parent / "elsewhere.py").as_posix()
+    uids = _assigned([_code("a_run", source=outside)], root=str(tmp_path))
+    assert uids["a_run"] == _uid("../elsewhere.py", "code", "a_run")
+
+
+def test_a_file_outside_the_root_has_one_uid_in_every_checkout_folder(tmp_path):
+    """A csproj reference ``../Domain/Domain.csproj`` names the same file in
+    every checkout, so its uid does not hold the checkout folder."""
+    node = {"id": "ext_domain_domain_csproj", "label": "Domain.csproj", "file_type": "code",
+            "source_file": "../Domain/Domain.csproj"}
+    uids = set()
+    for checkout in ("alice_home/proj", "bob_elsewhere/checkout/proj"):
+        root = tmp_path / checkout
+        root.mkdir(parents=True)
+        uids.add(_assigned([node], root=str(root))["ext_domain_domain_csproj"])
+    assert len(uids) == 1
+
+
+def test_a_file_with_no_path_relative_to_the_root_keeps_its_absolute_path(tmp_path, monkeypatch):
+    """A file on another drive than the root has no relative form."""
+    import os.path
+
+    def no_relative_form(path, start=None):
+        raise ValueError("path is on mount 'D:', start on mount 'C:'")
+
+    outside = (tmp_path.parent / "elsewhere.py").as_posix()
+    monkeypatch.setattr(os.path, "relpath", no_relative_form)
     uids = _assigned([_code("a_run", source=outside)], root=str(tmp_path))
     assert uids["a_run"] == _uid(outside, "code", "a_run")
 

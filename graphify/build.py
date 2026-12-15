@@ -1109,7 +1109,10 @@ def assign_uids(nodes: list, edges: list, root: "str | None", *,
     ``relative_to``, ``root`` by default), spelled the way ``_prune_identity`` spells it
     (``./``, ``..`` and absolute spellings are one file; an in-root symlink
     is its own file) with each component on disk spelled as its directory
-    lists it (a case-only respelling is one file), then:
+    lists it (a case-only respelling is one file); a file outside ``root``
+    keeps a ``../`` path relative to it, so no key holds the checkout
+    folder (one on another drive, with no relative form, stays absolute),
+    then:
 
     - a shared module/namespace or an external concept: ``shared``, its type
       and exact label, and no file (every importing file mints it);
@@ -1205,6 +1208,14 @@ def assign_uids(nodes: list, edges: list, root: "str | None", *,
             path = _prune_identity(source, relative_to or root)
             if lead and path and os.path.normcase(path).startswith(os.path.normcase(lead)):
                 path = on_disk(path[len(lead):])
+            elif base and path:
+                # Outside the root: relative to it too (``../x``), so the key
+                # does not hold the checkout folder; a path on another drive
+                # has no relative form and stays absolute.
+                try:
+                    path = on_disk(os.path.relpath(path, base).replace("\\", "/"))
+                except ValueError:
+                    pass
             relpaths[source] = path
         return relpaths[source]
 

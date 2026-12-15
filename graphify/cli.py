@@ -1088,7 +1088,7 @@ def _record_extract_cost(graphify_out: Path, input_tokens: int, output_tokens: i
         print(f"[graphify extract] warning: could not write {cost_path}: {exc}", file=sys.stderr)
 
 
-def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str], root: str) -> int:
+def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str], root: str | None = None) -> int:
     """Drop nodes/edges/hyperedges owned by ``stale_sources`` from graph.json
     in place. Returns the number of nodes removed.
 
@@ -1101,7 +1101,9 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str], root: 
     A rewrite gives a node that predates uids its uid (``upgrade_saved_graph``),
     keyed from the extract's scan ``root`` (D-t) with its paths under the
     directory ``saved_paths_base`` gives (D-u), a graph with pre-#1504
-    short ids too; the extract that calls this notes the rebuild.
+    short ids too; the extract that calls this notes the rebuild. With no
+    ``root`` the scan root is unknown, so no node is upgraded or given a uid
+    (D-t, D-w: uids only where the scan root is known).
     """
     try:
         data = json.loads(graph_path.read_text(encoding="utf-8"))
@@ -1189,10 +1191,12 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str], root: 
         not hyper_changed and not nested_changed
     ):
         return 0
-    # The rewrite keeps every node with a uid (#3774): one that predates uids
-    # gets it here, keyed against the whole graph as it was built.
-    from graphify.build import saved_paths_base, upgrade_saved_graph
-    upgrade_saved_graph(data, root, relative_to=saved_paths_base(graph_path, root))
+    # With the scan root known, the rewrite keeps every node with a uid
+    # (#3774): one that predates uids gets it here, keyed against the whole
+    # graph as it was built. Without it a uid could not be keyed (D-t, D-w).
+    if root is not None:
+        from graphify.build import saved_paths_base, upgrade_saved_graph
+        upgrade_saved_graph(data, root, relative_to=saved_paths_base(graph_path, root))
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
     if "hyperedges" in data:
