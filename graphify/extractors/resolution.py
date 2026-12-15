@@ -1241,6 +1241,8 @@ def _disambiguate_colliding_node_ids(
 ) -> None:
     """Rewrite only colliding node IDs, using source path as the disambiguator.
 
+    A salted node records its old id in ``pre_salt_id``.
+
     Module anchor nodes (#1327) are exempt: ``import CoreKit`` from three files
     yields three ``type=module`` nodes with the same id but different
     source_files. Those are the *same* module, not distinct same-named symbols,
@@ -1316,6 +1318,7 @@ def _disambiguate_colliding_node_ids(
                 new_id = naive.get(source_key) or _make_id(source_key, old_id)
             remap[(old_id, source_key)] = new_id
             if new_id != old_id:
+                node.setdefault("pre_salt_id", old_id)
                 node["id"] = new_id
         for node in group:
             for folded_file in folded_files.get(id(node), ()):

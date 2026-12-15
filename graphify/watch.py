@@ -1296,6 +1296,14 @@ def _relativize_source_files(payload: dict, root: Path, *, scope: Path | None = 
                     continue
 
 
+def _uid_path_base(watch_root: Path, project_root: Path) -> Path:
+    """The directory a rebuild's relative ``source_file`` values are under:
+    ``project_root`` when the scan root is inside it, else the scan root,
+    whose paths :func:`_rebase_relative_source_files` cannot rebase
+    (``update ../sibling``, cx8_3)."""
+    return project_root if _is_relative_to(watch_root, project_root) else watch_root
+
+
 def _rebase_relative_source_files(payload: dict, source_root: Path, target_root: Path) -> None:
     """Rebase cache-root-relative source paths onto the project root."""
     if source_root == target_root:
@@ -1859,8 +1867,13 @@ def _reconcile_existing_graph(
     deleted_source_identities: set[str],
     is_ignored_always: Callable[[Path], bool] | None = None,
     is_ignored_full: Callable[[Path], bool] | None = None,
-) -> tuple[dict, dict]:
+) -> tuple[dict, dict, bool]:
     """Merge fresh extraction with preserved graph entries and evict stale sources.
+
+    Returns the merged extraction, the loaded saved graph (the baseline,
+    with this scheme's uids), and whether loading gave any saved node a
+    uid: the baseline then no longer matches the file, which must be
+    rewritten even when its topology is unchanged (cx9_2).
 
     ``is_ignored_always``/``is_ignored_full`` (#2495) report whether a LIVE
     ignore rule matches a path, mirroring the detect() call that produced
@@ -1873,7 +1886,7 @@ def _reconcile_existing_graph(
     """
     existing_graph_data: dict = {}
     if not existing_graph.exists():
-        return result, existing_graph_data
+        return result, existing_graph_data, False
 
     # Fail-closed load (#2251): build._read_existing_graph_json raises
     # ValueError when the file exceeds the size cap and RuntimeError when it
@@ -1887,7 +1900,20 @@ def _reconcile_existing_graph(
     from graphify.build import _read_existing_graph_json
     existing = _read_existing_graph_json(existing_graph)
     if existing is None:
-        return result, existing_graph_data
+        return result, existing_graph_data, False
+    # Saved nodes get this scheme's uid, keyed against the whole saved graph
+    # (#3774) from the scan root this run's fresh records get theirs from
+    # (D-t), their paths under the directory the previous run's marker says
+    # (D-u; this run writes its own marker only after the graph); a legacy
+    # short-ID graph too, with a rebuild note (D-s) read with the same
+    # offset (cx8_6).
+    from graphify.build import legacy_id_note, saved_paths_base, upgrade_saved_graph
+    _base = _uid_path_base(watch_root, project_root)
+    _note = legacy_id_note(existing.get("nodes", []), existing_graph, root=watch_root, relative_to=_base)
+    if _note:
+        print(f"[graphify watch] note: {_note}", file=sys.stderr)
+    uids_upgraded = upgrade_saved_graph(existing, str(watch_root),
+                                        relative_to=saved_paths_base(existing_graph, watch_root, _base))
     existing_graph_data = existing
 
     # Backfill tier provenance on legacy items (#2334), mirroring
@@ -2328,7 +2354,7 @@ def _reconcile_existing_graph(
             "hyperedges": merged_hyperedges,
             "input_tokens": 0,
             "output_tokens": 0,
-        }, existing_graph_data
+        }, existing_graph_data, uids_upgraded
     except Exception as exc:
         # Post-load reconciliation failure: fall back to the fresh extraction
         # while keeping the loaded baseline, so _check_shrink still guards the
@@ -2339,7 +2365,7 @@ def _reconcile_existing_graph(
             "extraction only.",
             file=sys.stderr,
         )
-        return result, existing_graph_data
+        return result, existing_graph_data, uids_upgraded
 
 
 def _node_community_map(graph_data: dict) -> dict[str, int]:
@@ -2851,9 +2877,13 @@ def _current_build_state(
 
     A different scan root, file set, ignore set, output shape or extractor
     necessarily writes a different graph, so the previous run's stamp cannot
-    vouch for it.
+    vouch for it. The same holds for the node uid scheme (#3774): a stamp
+    from before it, or from an older scheme, misses once, so that run's
+    reconcile persists current-scheme uids into graph.json (cx10_5).
     """
     import hashlib
+
+    from graphify.build import UID_SCHEME
 
     rc = watch_root / RC_FILENAME
     try:
@@ -2866,6 +2896,7 @@ def _current_build_state(
         rc_digest = ""
     return {
         "epoch": _extractor_epoch(),
+        "uid_scheme": UID_SCHEME,
         "scan_root": str(watch_root),
         "scan_digest": scan_digest,
         "follow_symlinks": bool(follow_symlinks),
@@ -2980,6 +3011,29 @@ def _build_state_matches(out: Path, state: dict) -> bool:
     if (out / _HTML_STALE_MARKER).exists():
         return False
     return prev.get("html_present") is (out / "graph.html").exists()
+
+
+def _stamp_vouches_for_uids(out: Path) -> bool:
+    """True when the build-state stamp says graph.json, as it is on disk now,
+    was written with current-scheme node uids (#3774, cx10_5).
+
+    Read from the stamp, not the graph, so an unchanged run never parses a
+    graph that may be hundreds of MiB. A stamp from before uids, from an older
+    scheme, or for a graph another writer has since replaced cannot vouch.
+    """
+    from graphify.build import UID_SCHEME
+
+    try:
+        prev = json.loads((out / _BUILD_STATE_NAME).read_text(encoding="utf-8"))
+        st = (out / "graph.json").stat()
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(prev, dict)
+        and prev.get("uid_scheme") == UID_SCHEME
+        and prev.get("graph_size") == st.st_size
+        and prev.get("graph_mtime_ns") == st.st_mtime_ns
+    )
 
 
 def _reconcile_graph_html(out: Path, graph_data: dict) -> str | None:
@@ -3460,7 +3514,10 @@ def _rebuild_code_inner(
                             f"[graphify watch] Incremental: none of the {scanned} scanned "
                             "files differ from the last build."
                         )
-                        if not excluded_rows and not report_missing:
+                        # A graph its stamp cannot vouch for may lack uids
+                        # (cx10_5): reconcile the empty change set instead,
+                        # which persists them and stamps the scheme.
+                        if not excluded_rows and not report_missing and _stamp_vouches_for_uids(out):
                             return True
 
         # #2495: hand reconcile the same ignore decisions the detect() call
@@ -3968,7 +4025,7 @@ def _rebuild_code_inner(
         # source_file matches a path that was changed (re-extracted) or deleted —
         # otherwise the old nodes for those files would survive forever.
         try:
-            result, existing_graph_data = _reconcile_existing_graph(
+            result, existing_graph_data, uids_upgraded = _reconcile_existing_graph(
                 existing_graph,
                 result,
                 out=out,
@@ -3994,10 +4051,23 @@ def _rebuild_code_inner(
             return False
 
         # The equality skips below compare parsed data, not layout; an existing
-        # multi-line graph.json must still be rewritten compact (#3413).
-        legacy_layout = existing_graph.exists() and not _is_single_line(existing_graph)
+        # multi-line graph.json must still be rewritten compact (#3413), and
+        # one whose saved nodes got uids on load rewritten with them: the
+        # topology compare reads the upgraded baseline, not the file (cx9_2).
+        legacy_layout = (existing_graph.exists() and not _is_single_line(existing_graph)) or uids_upgraded
 
         _relativize_source_files(result, project_root, scope=watch_root)
+        # Every node written carries a uid (#3774): fresh records get theirs
+        # here (saved ones were upgraded on load), before
+        # build_from_json's rekeys and doc-twin fold. source_file is now
+        # relative to project_root, or to the scan root outside it (cx8_3);
+        # the uid's path is relative to the scan root, as `extract <path>`
+        # keys it, however the path was spelled.
+        from graphify.build import assign_uids as _assign_uids
+        _assign_uids(
+            result.get("nodes", []), result.get("edges", []), str(watch_root),
+            relative_to=str(_uid_path_base(watch_root, project_root)),
+        )
         # Source files re-extracted this run — their symbol sets may legitimately
         # shrink (a removed function), so the shrink-guard should not block the
         # write when every lost node belongs to one of them (or a deleted file).

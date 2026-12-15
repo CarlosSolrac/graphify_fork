@@ -268,11 +268,11 @@ def _git_head(cwd: "str | Path | None" = None) -> str | None:
 MALFORMED_GRAPH = object()
 
 
-def _load_existing_graph_nodes(path: "str | Path"):
-    """The raw ``nodes`` list of an existing graph.json, or a sentinel.
+def existing_graph_data(path: "str | Path"):
+    """The parsed existing graph.json, or a sentinel.
 
     Returns:
-      - a ``list`` of node dicts when the file parses;
+      - the parsed ``dict`` when the file parses and holds a ``nodes`` list;
       - ``None`` when there is verifiably nothing to protect — absent, empty, or
         over the size cap (matching how :func:`to_json` lets the new graph
         replace an empty/oversized file);
@@ -280,9 +280,7 @@ def _load_existing_graph_nodes(path: "str | Path"):
         unparseable — the caller must treat this as fail-closed (refuse to
         overwrite), mirroring to_json's #479 handling of a corrupt/mid-write file.
 
-    Shared loading logic for :func:`existing_graph_node_count` and
-    :func:`existing_graph_node_counts_by_source`, which differ only in how
-    they summarize this same list.
+    The extract CLI's dedup guard reads the whole graph from this (#3774).
     """
     p = Path(path)
     if not p.exists():
@@ -308,7 +306,19 @@ def _load_existing_graph_nodes(path: "str | Path"):
     except Exception:
         return MALFORMED_GRAPH
     nodes = data.get("nodes") if isinstance(data, dict) else None
-    return nodes if isinstance(nodes, list) else MALFORMED_GRAPH
+    return data if isinstance(nodes, list) else MALFORMED_GRAPH
+
+
+def _load_existing_graph_nodes(path: "str | Path"):
+    """The raw ``nodes`` list of an existing graph.json, or ``None`` /
+    :data:`MALFORMED_GRAPH` as :func:`existing_graph_data` returns them.
+
+    Shared loading logic for :func:`existing_graph_node_count` and
+    :func:`existing_graph_node_counts_by_source`, which differ only in how
+    they summarize this same list.
+    """
+    data = existing_graph_data(path)
+    return data["nodes"] if isinstance(data, dict) else data
 
 
 def existing_graph_node_count(path: "str | Path"):

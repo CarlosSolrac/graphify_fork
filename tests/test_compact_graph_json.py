@@ -155,7 +155,7 @@ def test_prune_output_is_one_line(tmp_path):
     data["nodes"][1]["source_file"] = "gone.py"
     graph.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
-    assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+    assert _prune_graph_json_sources(graph, ["gone.py"], str(tmp_path)) == 1
 
     pruned = _assert_one_line(graph)
     assert [n["id"] for n in pruned["nodes"]] == ["keep"]

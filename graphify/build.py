@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import unicodedata
+from hashlib import blake2b
 from collections.abc import Iterable
 from pathlib import Path
 import networkx as nx
@@ -371,6 +372,7 @@ def _mint_external_stub(G: "nx.Graph", node_set: set, nid: str) -> None:
         type="external",
         external=True,
         source_file="",
+        uid=_shared_uid("external", nid),
     )
     node_set.add(nid)
 
@@ -424,6 +426,7 @@ def mint_external_stubs_in_data(data: dict) -> None:
                 "type": "external",
                 "external": True,
                 "source_file": "",
+                "uid": _shared_uid("external", tgt),
             })
             minted.add(tgt)
 
@@ -1034,6 +1037,460 @@ def _prune_identity(p: str | None, root: str | None = None) -> str | None:
             else:
                 path = base / suffix
     return os.path.normpath(str(path)).replace("\\", "/")
+
+
+# A node uid is "<scheme>:<hash of its key>". Bump the scheme when a key rule
+# changes, so a saved graph made under the old rules is re-keyed on load (#3774).
+UID_SCHEME = "1"
+_UID_PREFIX = UID_SCHEME + ":"
+_UID_LINE = re.compile(r"L(\d+)")
+# assembly's own file_type set; anything else folds as build_from_json folds it
+_UID_FILE_TYPES = frozenset({"code", "document", "paper", "image", "rationale", "concept"})
+
+
+def _uid_key(*fields: str) -> str:
+    """The key of ``fields``: each as its length, ``:`` and itself, so no
+    field's text can spell another sequence of fields (cx6_8)."""
+    return "".join(f"{len(field)}:{field}" for field in fields)
+
+
+def _uid_of_key(key: str, rank: int = 1) -> str:
+    """The uid of a key: ``"1:"`` and the 8-byte blake2b of the key and,
+    past the first, its ordinal as ``#<rank>``. A key is a run of length-
+    prefixed fields, and no field starts with ``#``, so no key spells
+    another's ordinal."""
+    text = key if rank == 1 else f"{key}#{rank}"
+    return _UID_PREFIX + blake2b(text.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def _shared_uid(node_type: str, label: str) -> str:
+    """The uid of a shared module/namespace or external node: no file (#3774)."""
+    return _uid_of_key(_uid_key("shared", node_type, label))
+
+
+def _uid_file_type(value: object) -> str:
+    """``file_type`` as build_from_json folds it: missing or not a str is
+    ``concept``; an alias maps through ``_FILE_TYPE_SYNONYMS``."""
+    if not isinstance(value, str) or not value:
+        return "concept"
+    return value if value in _UID_FILE_TYPES else _FILE_TYPE_SYNONYMS.get(value, "concept")
+
+
+def _uid_source(node: dict) -> object:
+    """The file a raw record names, read as build reads it: ``source_file``,
+    then the legacy ``source`` field, then the ``_fold_node_aliases`` aliases."""
+    source = node.get("source_file")
+    if not source and "source_file" not in node and isinstance(node.get("source"), str):
+        source = node["source"]
+    if not source:
+        source = next(
+            (node[alias] for alias in ("file", "path", "filepath", "src")
+             if isinstance(node.get(alias), str) and node[alias].strip()),
+            None,
+        )
+    return source
+
+
+def assign_uids(nodes: list, edges: list, root: "str | None", *,
+                relative_to: "str | None" = None) -> None:
+    """Give every node record without a ``uid`` one, in place (#3774).
+
+    A uid names an entity across builds, whatever id this build gives it.
+    Two nodes may share one: a graph written with --no-dedup can keep a
+    legacy-stem id beside its canonical form. It is computed from the
+    extractor's own record, before entity dedup's collision renames and
+    build_from_json's rekeys and doc-twin fold. A record that already has
+    one (a saved node) keeps it; when every record has one, nothing is
+    computed. The uid is
+    ``"1:" + blake2b(key, digest_size=8)`` (:func:`_uid_of_key`); the key
+    is a run of length-prefixed fields (:func:`_uid_key`), so no label
+    spells another key (cx6_8). It starts with the file's
+    path relative to ``root`` (a relative ``source_file`` is a path under
+    ``relative_to``, ``root`` by default), spelled the way ``_prune_identity`` spells it
+    (``./``, ``..`` and absolute spellings are one file; an in-root symlink
+    is its own file) with each component on disk spelled as its directory
+    lists it (a case-only respelling is one file), then:
+
+    - a shared module/namespace or an external concept: ``shared``, its type
+      and exact label, and no file (every importing file mints it);
+    - a node with no file: ``nofile`` and its id;
+    - a page: ``page``; its semantic ``<slug>_doc`` twin (``_doc_twin_remap``,
+      on the normalized paths, the folded file_types and the twin's canonical
+      id) takes the page's
+      uid, since build_from_json folds the two into one node, and so does a
+      twin whose page is not among ``nodes``; a heading or AST record of the
+      twin's id keeps its own;
+    - a heading: ``heading``, then each heading ancestor's label and its
+      rank among the headings of its label under its parent, from the
+      ``contains`` edges, then its own label;
+    - a rationale: ``rationale``, the uid the node it explains (its
+      ``rationale_for`` edge) ends with, after its ordinal and the doc-twin
+      fold (cx6_4), and its label; a fixed-size uid, so a chain's keys do
+      not grow with its length. ``id:`` and the explained id instead when
+      that node is not among ``nodes``, or when the edge closes a cycle of
+      rationales (the last edge met walking up from the first rationale of
+      the cycle in input order, cx6_3);
+    - a code symbol: ``code`` and its ``pre_salt_id`` or id; a semantic
+      ``code`` record (not AST tier) has its canonical id, as below;
+    - anything else (an LLM concept, a csproj/xaml concept): its file_type
+      and its id as build_from_json's rekey makes a legacy stem canonical
+      (``_semantic_id_remap``, given the normalized path, then an absolute
+      raw path); its label is prose a re-extraction may reword, its id the
+      extractor keeps (U2).
+
+    ``file_type`` and edges are read as assembly reads them: aliases folded
+    (``pattern`` is ``concept``, ``type: contains`` is a ``contains`` edge,
+    ``_src``/``_tgt`` the direction of an arc stored reversed, a non-str
+    label the ``name`` alias or the id) and numeric ids as str. A
+    ``contains`` or ``rationale_for`` edge is read for the file it states
+    (its ``source_file``), so fragments that reuse an id each keep their
+    own; a node with no edge of its file takes its id's first. Pages,
+    headings and rationales keep structural keys: their ids carry line
+    numbers or ordinals. No key holds a line number, so a uid survives a
+    line shift. Two headings or rationales of
+    one key but different ids get an ordinal in document order, after the
+    key (no label can spell it); a record that already has a
+    uid is ranked among them and keeps its uid, which no other id takes;
+    records of one id share their uid.
+    """
+    from graphify.dedup import _SHARED_ID_TYPES
+    from graphify.ids import _file_stem
+
+    records = [n for n in nodes if isinstance(n, dict)]
+    if all(isinstance(n.get("uid"), str) and n["uid"] for n in records):
+        return  # build() gave them; build_from_json runs this again
+    # Two files can mint one id: every record of an id, in input order.
+    by_id: dict[str, list[dict]] = {}
+    for node in records:
+        node_id = _coerce_id(node.get("id"))
+        if isinstance(node_id, str):
+            by_id.setdefault(node_id, []).append(node)
+    relpaths: dict[str, "str | None"] = {}
+    base = os.path.normpath(str(Path(root).resolve())).replace("\\", "/") if root else None
+    # What a path under ``base`` starts with: a filesystem root (``E:/``,
+    # ``/``) already ends in its separator (cx8_7).
+    lead = (base if base.endswith("/") else base + "/") if base else None
+    listings: dict[str, dict[str, list[str]]] = {}
+
+    def on_disk(rel: str) -> str:
+        """``rel`` under ``base`` with each existing component spelled as
+        its directory lists it, so a case-folding file system's respelling
+        is one file (N1). A listing names a symlink, never its target (E5).
+        From the first component not on disk (a deleted file) the spelling
+        stays as given. Each directory is listed once."""
+        parts = rel.split("/")
+        here = str(base)
+        for index, part in enumerate(parts):
+            if not os.path.lexists(os.path.join(here, part)):
+                break
+            if here not in listings:
+                names: dict[str, list[str]] = {}
+                try:
+                    with os.scandir(here) as entries:
+                        for entry in entries:
+                            names.setdefault(entry.name.casefold(), []).append(entry.name)
+                except OSError:
+                    pass  # unreadable: its components keep their spelling
+                listings[here] = names
+            same = listings[here].get(part.casefold(), [])
+            if part not in same and len(same) == 1:
+                parts[index] = same[0]
+            here = os.path.join(here, parts[index])
+        return "/".join(parts)
+
+    def relpath(source: object) -> "str | None":
+        if not isinstance(source, str) or not source.strip():
+            return None
+        if source not in relpaths:
+            path = _prune_identity(source, relative_to or root)
+            if lead and path and os.path.normcase(path).startswith(os.path.normcase(lead)):
+                path = on_disk(path[len(lead):])
+            relpaths[source] = path
+        return relpaths[source]
+
+    # Structural edges by the file that states them, then by id alone: two
+    # fragments may reuse an id under different parents (cx3_5).
+    contains_parent: dict[object, str] = {}
+    explains: dict[object, str] = {}
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        # as assembly reads it: numeric endpoints are str ids, and ``type`` /
+        # ``relationship`` stand in for a missing ``relation`` (#2194)
+        source = _coerce_id(edge.get("_src", edge.get("source", edge.get("from"))))
+        target = _coerce_id(edge.get("_tgt", edge.get("target", edge.get("to"))))
+        if not (isinstance(source, str) and isinstance(target, str)):
+            continue
+        relation = edge.get("relation") or next(
+            (edge[k] for k in ("type", "relationship") if isinstance(edge.get(k), str) and edge[k]),
+            None,
+        )
+        if relation == "contains":
+            index, child, other = contains_parent, target, source
+        elif relation == "rationale_for":
+            index, child, other = explains, source, target
+        else:
+            continue
+        index.setdefault((relpath(_uid_source(edge)), child), other)
+        index.setdefault(child, other)
+
+    def edge_of(index: dict, node_id: str, rel: "str | None") -> "str | None":
+        """The other end of ``node_id``'s edge that ``rel`` states, else of
+        its first edge."""
+        return index.get((rel, node_id), index.get(node_id))
+
+    def label_of(node: dict) -> str:
+        """The label as assembly repairs it (cx3_6): a non-str one is the
+        ``name`` alias, else the id; a missing or empty one the alias."""
+        label, name = node.get("label"), node.get("name")
+        name = name if isinstance(name, str) else ""
+        if "label" in node and not isinstance(label, str):
+            return name or str(_coerce_id(node.get("id")))
+        return label or name
+
+    def record(node_id: object, rel: "str | None") -> "dict | None":
+        """The record of ``node_id`` in the file ``rel``, else its first."""
+        same = by_id.get(node_id) if isinstance(node_id, str) else None
+        if not same:
+            return None
+        return next((n for n in same if relpath(_uid_source(n)) == rel), same[0])
+
+    canonical: dict[tuple[str, str, object], str] = {}
+
+    def canonical_id(node_id: str, node: dict, rel: str) -> str:
+        """``node_id`` as build_from_json's rekey leaves it. The normalized
+        path ``rel`` is tried first (so ``docs/../docs/x`` is ``docs/x``);
+        then an absolute raw path, whose own stem an id may carry (#2197)."""
+        raw = _uid_source(node)
+        if (node_id, rel, raw) not in canonical:
+            remap = _semantic_id_remap([{**node, "id": node_id, "source_file": rel}], root)
+            if node_id not in remap and isinstance(raw, str) and raw_is_abs(raw):
+                remap = _semantic_id_remap([{**node, "id": node_id, "source_file": raw}], root)
+            canonical[(node_id, rel, raw)] = remap.get(node_id, node_id)
+        return canonical[(node_id, rel, raw)]
+
+    absolute: dict[str, bool] = {}
+
+    def raw_is_abs(raw: str) -> bool:
+        if raw not in absolute:
+            absolute[raw] = _is_abs(raw.replace("\\", "/"))
+        return absolute[raw]
+
+    sibling_ranks: "dict[tuple, int] | None" = None
+
+    def sibling_rank(heading_id: str, rel: "str | None") -> int:
+        """1 + how many headings of the same label and parent in ``rel``
+        come before ``heading_id`` there, in document order (its first
+        heading record in ``rel``)."""
+        nonlocal sibling_ranks
+        if sibling_ranks is None:
+            groups: dict[tuple, list[tuple[int, str]]] = {}
+            placed: set[tuple] = set()
+            for heading in records:
+                other_id = _coerce_id(heading.get("id"))
+                other_rel = relpath(_uid_source(heading))
+                if heading.get("node_kind") != "heading" or not isinstance(other_id, str) \
+                        or (other_rel, other_id) in placed:
+                    continue
+                placed.add((other_rel, other_id))
+                group = (other_rel, edge_of(contains_parent, other_id, other_rel), label_of(heading))
+                groups.setdefault(group, []).append((line(heading), other_id))
+            sibling_ranks = {
+                (group[0], other_id): rank
+                for group, entries in groups.items()
+                for rank, (_, other_id) in enumerate(sorted(entries), start=1)
+            }
+        return sibling_ranks.get((rel, heading_id), 1)
+
+    # What each rationale keys on: the uid of the node it explains, or
+    # ``id:<target>``; set before the rationale is keyed (cx6_4).
+    parent_refs: dict[int, str] = {}
+
+    def kind_of(node: dict) -> str:
+        """Which key ``key_of`` gives ``node``: ``shared``, ``nofile``,
+        ``page``, ``heading``, else its folded file_type. A document's file
+        node is a page as the doc-twin fold reads one (``_doc_twin_remap``):
+        marked ``node_kind: page``, or unmarked with its file's label, as a
+        graph built before pages were marked holds it (cx7_1); unmarked, it
+        is the file's own id too, so a concept labelled with the file name
+        is not its page (cx4_1)."""
+        file_type = _uid_file_type(node.get("file_type"))
+        if node.get("type") in _SHARED_ID_TYPES or node.get("type") == "external":
+            return "shared"
+        rel = relpath(_uid_source(node))
+        if rel is None:
+            return "nofile"
+        if node.get("node_kind") == "heading":
+            return "heading"
+        # The id test first: only a record with its file's own id has its
+        # label read, so the pass adds no label scan per document record.
+        if file_type == "document" and (node.get("node_kind") == "page" or (
+                isinstance(node_id := _coerce_id(node.get("id")), str)
+                and canonical_id(node_id, node, rel) == make_id(_file_stem(Path(rel)))
+                and _is_file_node_label(label_of(node), rel))):
+            return "page"
+        return file_type
+
+    def key_of(node_id: str, node: dict) -> str:
+        label = label_of(node)
+        kind = kind_of(node)
+        rel = relpath(_uid_source(node))
+        if kind == "shared":
+            parts: tuple = ("shared", node.get("type"), label)
+        elif rel is None:  # kind ``nofile``
+            parts = ("nofile", node_id)
+        elif kind == "page":
+            parts = (rel, "page")
+        elif kind == "heading":
+            path = [label]
+            walked = {node_id}
+            parent = edge_of(contains_parent, node_id, rel)
+            while isinstance(parent, str) and parent not in walked \
+                    and (up := record(parent, rel)) is not None and up.get("node_kind") == "heading":
+                walked.add(parent)
+                # which of its same-label siblings the ancestor is, so a
+                # child added under an earlier twin is not this one (cx2_6);
+                # a field of its own, so no label spells it (cx6_8)
+                path[:0] = [label_of(up), str(sibling_rank(parent, rel))]
+                parent = edge_of(contains_parent, parent, rel)
+            parts = (rel, "heading", *path)
+        elif kind == "rationale":
+            parts = (rel, "rationale", parent_refs[id(node)], label)
+        elif kind == "code":
+            # an AST symbol is canonical (a salted one keeps its old id); a
+            # semantic record is rekeyed by build_from_json like a concept
+            symbol = node.get("pre_salt_id") or (
+                node_id if _is_ast_tier(node) else canonical_id(node_id, node, rel)
+            )
+            parts = (rel, "code", symbol)
+        else:
+            # a salted record keeps its old id, as a code symbol does (cx9_3)
+            parts = (rel, kind, node.get("pre_salt_id") or canonical_id(node_id, node, rel))
+        return _uid_key(*(str(part) for part in parts))
+
+    def line(node: dict) -> int:
+        match = _UID_LINE.match(str(node.get("source_location") or ""))
+        return int(match.group(1)) if match else 0
+
+    def give(subset: list) -> set[int]:
+        """Give each record of ``subset`` without a uid its key's uid, with
+        its ordinal among the ids of its key past the first; ``subset``
+        holds every record of each heading or rationale key it has. The
+        ``id()`` of each record given one."""
+        # key -> {id: first line}: ids that share a key, for the ordinal
+        pending: list[tuple[dict, str, str]] = []
+        first_line: dict[str, dict[str, int]] = {}
+        for node in subset:
+            uid = node.get("uid")
+            node_id = _coerce_id(node.get("id"))
+            if (isinstance(uid, str) and uid) or not isinstance(node_id, str):
+                continue
+            key = key_of(node_id, node)
+            pending.append((node, node_id, key))
+            if node.get("node_kind") == "heading" or _uid_file_type(node.get("file_type")) == "rationale":
+                lines = first_line.setdefault(key, {})
+                lines[node_id] = min(lines.get(node_id, line(node)), line(node))
+        given = {id(node) for node, _, _ in pending}
+        # A record that already has a uid (a saved heading) holds its place and
+        # its uid among the ones of its key: a new one of the key is ranked
+        # beside it and never takes its uid (cx3_2).
+        taken: dict[str, dict[str, str]] = {}
+        if first_line:
+            for node in subset:
+                uid, node_id = node.get("uid"), _coerce_id(node.get("id"))
+                if id(node) in given or not isinstance(node_id, str) or not (isinstance(uid, str) and uid) \
+                        or not (node.get("node_kind") == "heading"
+                                or _uid_file_type(node.get("file_type")) == "rationale"):
+                    continue
+                key = key_of(node_id, node)
+                if key in first_line:
+                    lines = first_line[key]
+                    lines[node_id] = min(lines.get(node_id, line(node)), line(node))
+                    taken.setdefault(key, {})[uid] = node_id
+        ordinal: dict[tuple[str, str], int] = {}
+        for key, lines in first_line.items():
+            for rank, node_id in enumerate(sorted(lines, key=lambda i, lines=lines: (lines[i], i)), start=1):
+                ordinal[(key, node_id)] = rank
+        for node, node_id, key in pending:
+            rank = ordinal.get((key, node_id), 1)
+            owners = taken.setdefault(key, {}) if key in first_line else {}
+            while True:
+                uid = _uid_of_key(key, rank)
+                if owners.get(uid, node_id) == node_id:
+                    break
+                rank += 1
+            owners[uid] = node_id
+            node["uid"] = uid
+        return given
+
+    # Rationales key on the uid of the node they explain, so they come last
+    # (below), after the doc-twin fold.
+    given = give([node for node in records if kind_of(node) != "rationale"])
+    # build_from_json folds a page's semantic ``<slug>_doc`` twin into one
+    # node, and entity dedup may keep either record first: both are the page,
+    # and so is a twin this run emits without its page (cx5_1). Each record
+    # is judged alone, by the fold's own test (``_doc_twin_remap``) against
+    # its file's page, or a stand-in when the id is that file's own: a
+    # heading or AST record of the id is never the twin, in any input order
+    # (cx5_3). Matched as the fold sees them: on the normalized path and the
+    # folded file_type (a ``markdown`` twin is a document, cx9_1), and on
+    # the id the rekey gives a legacy-stem twin (``guide_doc`` ->
+    # ``docs_guide_doc``, cx3_3). A twin is its file's record of the id:
+    # another file's record of ``guide_doc`` is not this page's (cx4_1).
+    for node in records:
+        doc_id, rel = _coerce_id(node.get("id")), relpath(_uid_source(node))
+        if id(node) not in given or rel is None or not isinstance(doc_id, str) or not doc_id.endswith("_doc"):
+            continue
+        canon = canonical_id(doc_id, node, rel)
+        here = [n for n in by_id.get(canon[:-4], []) if relpath(_uid_source(n)) == rel]
+        page = next((n for n in here if kind_of(n) == "page"), None)
+        if page is None and (here or canon[:-4] != make_id(_file_stem(Path(rel)))):
+            continue
+        stand_in = page or {"id": canon[:-4], "file_type": "document", "node_kind": "page"}
+        # file_type folded as assembly folds it: a ``markdown`` twin is a
+        # ``document`` one to build_from_json's fold (cx9_1)
+        if _doc_twin_remap([{**stand_in, "source_file": rel, "file_type": _uid_file_type(stand_in.get("file_type"))},
+                            {**node, "id": canon, "source_file": rel, "file_type": _uid_file_type(node.get("file_type"))}]):
+            node["uid"] = page["uid"] if page is not None else _uid_of_key(_uid_key(rel, "page"))
+    # Each rationale after the node it explains: its key holds that node's
+    # final uid, after its ordinal and the doc-twin fold (cx6_4). Walking up
+    # from each rationale in input order, the edge that closes a cycle is
+    # cut, and its rationale keys on the explained id: no rationale waits on
+    # itself (cx6_3). A rationale's depth is its chain's length above it;
+    # the records of one key explain one node, so share a depth, and each
+    # depth is given at once.
+    explained: dict[int, tuple[object, "dict | None"]] = {}
+    depth: dict[int, int] = {}
+    by_depth: list[list[dict]] = []
+    for start in records:
+        if id(start) in depth or not isinstance(_coerce_id(start.get("id")), str) or kind_of(start) != "rationale":
+            continue
+        path: list[dict] = []
+        on_path: set[int] = set()
+        at = start
+        while True:
+            at_rel = relpath(_uid_source(at))
+            target = edge_of(explains, str(_coerce_id(at.get("id"))), at_rel)
+            up = record(target, at_rel)
+            on_path.add(id(at))
+            path.append(at)
+            if up is not None and id(up) in on_path:
+                up = None  # the edge that closes a cycle
+            explained[id(at)] = (target, up)
+            if up is None or kind_of(up) != "rationale" or id(up) in depth:
+                break
+            at = up
+        for at in reversed(path):
+            up = explained[id(at)][1]
+            depth[id(at)] = depth[id(up)] + 1 if up is not None and kind_of(up) == "rationale" else 0
+            if depth[id(at)] == len(by_depth):
+                by_depth.append([])
+            by_depth[depth[id(at)]].append(at)
+    for level in by_depth:
+        for node in level:
+            target, up = explained[id(node)]
+            parent_refs[id(node)] = up["uid"] if up is not None else f"id:{target}"
+        give(level)
 
 
 def _is_file_node_label(label: "str | None", source_file: "str | None") -> bool:
@@ -1696,6 +2153,34 @@ def legacy_id_source_prefix(graph_path: str | Path) -> str | None:
     return prefix
 
 
+def saved_paths_base(graph_path: "str | Path", root: "str | Path | None",
+                     relative_to: "str | Path | None" = None) -> "str | None":
+    """The directory the relative ``source_file`` values of the saved graph at
+    ``graph_path`` are under, for a run of scan ``root`` whose own records'
+    paths are under ``relative_to`` (``root`` when None) (D-u).
+
+    The previous run wrote the graph, so its marker says, not this run:
+    ``update src`` from the parent stores ``src/app.py`` and the relative
+    marker ``src`` (:func:`legacy_id_source_prefix`), while ``extract src``
+    stores ``app.py``. With such an offset, and a scan root that ends in it,
+    the paths are under the directory the root is that offset below.
+    Otherwise (no marker, an absolute one, ``.``, a root that does not end
+    in the offset, or no root) they are under this run's own base:
+    ``relative_to`` is returned, as a str. Read before the run writes its
+    own marker; nothing on disk but the marker is read.
+    """
+    own = None if relative_to is None else str(relative_to)
+    prefix = legacy_id_source_prefix(graph_path)
+    if prefix is None or root is None:
+        return own
+    scan_root = Path(root).resolve()
+    parts = prefix.split("/")
+    tail = scan_root.parts[-len(parts):]
+    if [os.path.normcase(p) for p in tail] != [os.path.normcase(p) for p in parts]:
+        return own
+    return str(scan_root.parents[len(parts) - 1])
+
+
 def graph_has_legacy_ids(nodes: list, root: str | Path | None = None, sample: int = 300,
                          source_prefix: str | None = None) -> bool:
     """Whether a loaded graph still uses pre-#1504 node IDs (parent-dir / filename
@@ -1764,6 +2249,100 @@ def graph_has_legacy_ids(nodes: list, root: str | Path | None = None, sample: in
     return False
 
 
+def legacy_id_note(nodes: list, graph_path: "str | Path", *, root: "str | Path | None" = None,
+                   relative_to: "str | Path | None" = None) -> str | None:
+    """The rebuild note for the saved graph at ``graph_path``, whose
+    ``nodes`` are given, when they use pre-#1504 short ids, else None.
+
+    Read as ``query`` and ``serve`` read it: :func:`graph_has_legacy_ids`
+    with the offset stored paths carry before the scan root. A run that
+    knows its scan ``root`` and the directory its own records' paths are
+    under (``relative_to``, ``root`` by default) gives them: the offset is
+    the root's path under the directory the saved paths are under
+    (:func:`saved_paths_base`, D-u), none when it is not under it (cx8_6);
+    an absolute saved path is read relative to that directory, or to the
+    root when there is no offset, so it is checked too (cx9_4).
+    Otherwise it is the marker's (:func:`legacy_id_source_prefix`). A check
+    that raises gives no note, as in ``query`` and ``serve``: the note never
+    stops a write (cx8_4). Two files of
+    one name in different folders minted one such id, so their nodes may
+    already be merged; the graph is still upgraded and written (D-s), and
+    only a rebuild splits them."""
+    try:
+        anchor = None
+        if root is None:
+            prefix = legacy_id_source_prefix(graph_path)
+        else:
+            base = saved_paths_base(graph_path, root, relative_to)
+            try:
+                offset = Path(root).resolve().relative_to(Path(base or root).resolve()).as_posix()
+            except ValueError:
+                offset = "."  # not under it: the paths are the root's own
+            prefix = None if offset == "." else offset
+            # an absolute path is read under the directory the prefix is
+            # relative to, so it carries the prefix as a relative one does (cx9_4)
+            anchor = str(root) if prefix is None else str(base)
+        legacy = graph_has_legacy_ids(nodes, root=anchor, source_prefix=prefix)
+    except Exception:
+        return None
+    if not legacy:
+        return None
+    return (
+        f"{graph_path} uses short node ids from before #1504: files with one name in "
+        "different folders shared an id, so their nodes may have been merged. Rebuild "
+        "it with `graphify extract <path> --force` (re-extracts everything, calls the "
+        "LLM), or `graphify extract <path> --force --code-only` (no LLM: code nodes are "
+        "rebuilt; docs merged by same-name collisions stay merged)."
+    )
+
+
+def upgrade_saved_graph(data: dict, root: "str | None", *, relative_to: "str | None" = None) -> bool:
+    """Give every node of a parsed saved graph.json this scheme's uid, in
+    place (#3774), so it compares by uid with a new build of the same files.
+
+    A node without a uid, or with one of another scheme, gets the uid a
+    fresh build gives it: :func:`assign_uids` over the saved nodes and their
+    ``links`` (or ``edges``), with the scan ``root`` the run gives its fresh
+    records (D-t) and ``relative_to``, the directory the saved paths are
+    under, which a caller that has the graph's path takes from
+    :func:`saved_paths_base` (D-u): only ``extract`` and ``update`` know
+    them, so a saved record and a fresh one of a file get one uid in a run,
+    whatever the cwd. Nothing else in ``data`` changes. A graph
+    with pre-#1504 short ids is upgraded too; :func:`legacy_id_note` is the
+    caller's to print (D-s).
+
+    Known gaps, accepted: an upgraded uid can differ from the one a fresh
+    build gives, so the shrink guard can miss a dedup removal:
+
+    - D-q: a pre-uid graph stores only a collision-renamed (salted) id,
+      without ``pre_salt_id``.
+    - D-r: an old-style alias respelled in case on re-extraction.
+    - D-t: a pre-#1504 graph keys rationale parents on the short AST id.
+    - D-u: ``update`` with an absolute ``GRAPHIFY_OUT`` writes an absolute
+      marker over cwd-relative paths, so their base cannot be told.
+    - D-w: a rationale whose target dedup folded keys on the survivor, and
+      one naming its target by a short alias keys on the resolved symbol.
+
+    ``graphify extract <path> --force`` rebuilds the graph and clears them all.
+
+    Returns whether any node was upgraded: a caller that compares the
+    upgraded ``data`` with a new build must still write the graph, or the
+    uids never reach disk (cx9_2).
+    """
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return False
+    stale = [n for n in nodes if isinstance(n, dict)
+             and not (isinstance(n.get("uid"), str) and n["uid"].startswith(_UID_PREFIX))]
+    if not stale:
+        return False
+    for node in stale:
+        node.pop("uid", None)
+    links = data.get("links") if "links" in data else data.get("edges")
+    assign_uids(nodes, links if isinstance(links, list) else [], root, relative_to=relative_to)
+    return True
+
+
 def _doc_twin_remap(nodes: list) -> dict[str, str]:
     """Map a markdown quick-scan's bare doc node ``<slug>`` to the semantic
     ``<slug>_doc`` node for the SAME file (#1799).
@@ -1807,7 +2386,7 @@ def _doc_twin_remap(nodes: list) -> dict[str, str]:
 
 
 def build_from_json(extraction: dict, *, directed: bool = False, root: str | Path | None = None,
-                    dedup: bool = True) -> nx.Graph:
+                    dedup: bool = True, uids: bool = True) -> nx.Graph:
     """Build a NetworkX graph from an extraction dict.
 
     directed=True produces a DiGraph that preserves edge direction (source→target).
@@ -1817,6 +2396,11 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     dedup=False preserves distinct non-AST IDs rather than coalescing nodes by
         file and label. AST/semantic and document-file twin reconciliation
         remain enabled.
+    uids=False keeps the uids records carry and gives none: a caller that
+        knows no scan root to key one from (cluster-only, D-t). Without a
+        root none are given either (D-w): an agent recipe that omits it
+        would key them on absolute paths a later scan-relative build cannot
+        match.
     """
     _root = str(Path(root).resolve()) if root else None
     # NetworkX <= 3.1 serialised edges as "links"; remap to "edges" for compatibility.
@@ -1837,6 +2421,11 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # Numeric ids from a loose backend become str before anything keys on them
     # (#2326) — after the links remap so aliased edges are covered too.
     _coerce_non_string_ids(extraction)
+    # A caller that skips build() (the agent workflow) still writes uids
+    # (#3774) when it names the scan root: given here, before the rekeys and
+    # folds below. A no-op when build() already gave every record one.
+    if uids and _root is not None:
+        assign_uids(extraction.get("nodes", []), extraction.get("edges", []), _root)
 
     # Canonicalize legacy node/edge schema before validation.
     for node in extraction.get("nodes", []):
@@ -1959,6 +2548,9 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             for key, value in _doc_nodes[bare_id].items():
                 if key not in {"id", "label", "source_location", "_origin"}:
                     _doc_nodes[doc_id].setdefault(key, value)
+            # The surviving node keeps its own uid (#3774): assign_uids gave a
+            # fresh twin the page's, and a saved one keeps the uid graph.json
+            # holds for it (cx4_3).
         extraction["nodes"] = [
             n for n in extraction.get("nodes", [])
             if not (isinstance(n, dict) and n.get("id") in _doc_remap)
@@ -2651,7 +3243,9 @@ def build(
     dedup=True (default) runs entity deduplication before building the graph.
     dedup_llm_backend: if set (e.g. "gemini", "claude", or "kimi"), uses LLM to resolve
         ambiguous pairs in the 75–92 Jaro-Winkler score zone.
-    root: if given, absolute source_file paths are made relative to root (#932).
+    root: if given, absolute source_file paths are made relative to root (#932),
+        and records without a uid get one keyed from it (#3774); without it
+        none are given (D-w).
     protected_ids: optional set of node IDs to protect from being collapsed with
         other protected nodes during incremental merge (#3477).
 
@@ -2672,6 +3266,14 @@ def build(
     _root = str(Path(root).resolve()) if root else None
     _dedup_collapsed = 0
     _dedup_remap: dict[str, str] = {}
+    _removed_records: list[dict] = []
+    _survivors: set[tuple[object, str]] = set()
+    # Before entity dedup, so each uid is taken from the extractor's own
+    # record, not from the id a collision rename or fold gives it (#3774).
+    # Only with a root, as build_from_json (D-w): one keyed on an absolute
+    # path no later scan-relative build matches.
+    if _root is not None:
+        assign_uids(combined["nodes"], combined["edges"], _root)
     if dedup and combined["nodes"]:
         # Numeric ids must be str before dedup, which keys on them and would
         # raise TypeError in _pick_winner's regex search (#2326). build_from_json
@@ -2703,13 +3305,28 @@ def build(
             hyperedges=combined.get("hyperedges"),
             protected_ids=protected_ids,
             remap_out=_dedup_remap,
+            removed_out=_removed_records,
         )
         _dedup_collapsed = _before_dedup - len(combined["nodes"])
+        # each survivor's uid and id before build_from_json rekeys it
+        _survivors = {(n.get("uid"), str(n.get("id"))) for n in combined["nodes"] if isinstance(n, dict)}
     G = build_from_json(combined, directed=directed, root=_root, dedup=dedup)
     # CLI reads this to tell a dedup shrink from a file deletion (#3774).
     # Popped before to_json so it is not stored in graph.json.
     if _dedup_collapsed:
         G.graph["_dedup_collapsed"] = _dedup_collapsed
+    # The (uid, id) of each record entity dedup merged or dropped, for the
+    # same guard, unless it was a copy of a survivor: one of the same uid
+    # and id, both as emitted, before build_from_json's rekey can make a
+    # merged legacy stem and its canonical form look alike (cx3_1).
+    # Popped before to_json too.
+    _removed_uids = sorted({
+        (r["uid"], str(r["id"]))
+        for r in _removed_records
+        if isinstance(r.get("uid"), str) and (r["uid"], str(r["id"])) not in _survivors
+    })
+    if _removed_uids:
+        G.graph["_entity_dedup_removed_uids"] = _removed_uids
     # Which ids dedup folded into which survivor, for the #479 write guard
     # (#4940). Popped by to_json, so it is not stored in graph.json.
     if _dedup_remap:
@@ -2717,19 +3334,78 @@ def build(
     return G
 
 
-def take_shrink_accounting(G) -> tuple[int, int]:
-    """Read and remove the #3774 counters.
+def dedup_lost_saved_ids(
+    saved_nodes: list, new_nodes: "Iterable[tuple[object, object]]",
+    removed: "Iterable[tuple[str, str]]",
+) -> "list[str]":
+    """The saved ids of the nodes entity dedup removed this run (#3774).
+    ``saved_nodes`` carry this scheme's uids (:func:`upgrade_saved_graph`).
 
-    ``build`` / ``build_merge`` stash these on ``G.graph`` for the extract
-    CLI. ``to_json`` also removes them so any other writer cannot persist
-    them into graph.json.
+    A uid names an entity, and two saved nodes may share one (a graph written
+    with --no-dedup can keep a legacy-stem id beside its canonical form).
+    ``new_nodes`` holds the new graph's ``(id, uid)`` pairs, ``removed`` the
+    ``(uid, id)`` of each record dedup removed that was not a copy of a
+    survivor (``build`` leaves those out: removing one removes nothing
+    saved). A uid dedup removed is lost when the new graph has fewer nodes
+    with it than the saved graph: merging a fresh twin into a saved node,
+    or dropping a shared module's copy, leaves the count as it was. Of a
+    lost uid, the saved ids dedup removed that no new node of that uid has
+    are listed (cx7_6: another saved alias of the uid is one extraction
+    stopped emitting); when dedup removed none of them by its saved
+    spelling, the saved ids no new node of that uid has (a new node of
+    another entity may reuse a saved id); if new nodes of the uid have them
+    all, the saved ids beyond the new count, in saved order. A uid is not compared when a new node has it and dedup removed
+    none of its saved ids, only fresh ones: those merged into the survivor,
+    and a saved twin the count lost is one extraction stopped emitting. A
+    node extraction dropped (a deleted symbol or file) is not dedup's and is
+    never listed (#5975). A
+    record whose id is neither a str nor a number names no node and is
+    skipped, as build skips it. Sorted.
+    """
+    saved = [n for n in saved_nodes if isinstance(n, dict) and isinstance(_coerce_id(n.get("id")), str)]
+    # only the uids dedup removed are compared, so only theirs are indexed
+    dropped: dict[str, set[str]] = {}
+    for uid, node_id in removed:
+        dropped.setdefault(uid, set()).add(str(node_id))
+    removed_ids = set(dropped)
+    new_ids: dict[object, set[object]] = {}
+    for node_id, uid in new_nodes:
+        if uid in removed_ids:
+            new_ids.setdefault(uid, set()).add(node_id)
+    saved_ids: dict[str, list[str]] = {}
+    for node in saved:
+        if node.get("uid") in removed_ids:
+            saved_ids.setdefault(node["uid"], []).append(str(_coerce_id(node["id"])))
+    lost: set[str] = set()
+    for uid in removed_ids:
+        ids = saved_ids.get(uid, [])
+        kept = new_ids.get(uid, set())
+        # a fresh id merged into a survivor of its uid removed no saved
+        # node: the twin the count lost is one extraction stopped emitting (cx4_2)
+        if kept and not dropped[uid].intersection(ids):
+            continue
+        if len(ids) > len(kept):
+            lost.update([i for i in ids if i in dropped[uid] and i not in kept]
+                        or [i for i in ids if i not in kept] or ids[len(kept):])
+    return sorted(lost)
+
+
+def take_shrink_accounting(G) -> tuple[int, int, list[tuple[str, str]]]:
+    """Read and remove the #3774 accounting.
+
+    Returns the count of records entity dedup removed, the count of saved
+    nodes the prune removed, and the sorted ``(uid, id)`` of the records
+    entity dedup merged or dropped that were not copies of a survivor. ``build`` / ``build_merge`` stash these on ``G.graph``
+    for the extract CLI. ``to_json`` also removes them so any other writer
+    cannot persist them into graph.json.
     """
     attrs = getattr(G, "graph", None)
     if not isinstance(attrs, dict):
-        return 0, 0
+        return 0, 0, []
     collapsed = int(attrs.pop("_dedup_collapsed", 0) or 0)
     pruned = int(attrs.pop("_pruned_node_count", 0) or 0)
-    return collapsed, pruned
+    removed = attrs.pop("_entity_dedup_removed_uids", None)
+    return collapsed, pruned, ([tuple(pair) for pair in removed] if isinstance(removed, list) else [])
 
 
 def take_dedup_remap(G) -> dict[str, str]:
@@ -2828,7 +3504,7 @@ def _read_existing_graph_json(graph_path: Path) -> "dict | None":
         ) from exc
 
 
-def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | None":
+def _load_existing_graph(graph_path: Path, root: "str | None") -> "tuple[list, list, list, bool] | None":
     """Load (nodes, edges, hyperedges, directed) from an existing graph.json for
     an incremental merge, accepting both the ``links`` and ``edges`` spellings
     and either hyperedge persistence slot (top-level or ``graph.hyperedges``).
@@ -2841,6 +3517,10 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     attrs are popped before saving in export.py, so going through the
     NetworkX round-trip loses direction permanently (#760).
 
+    Saved nodes get this scheme's uid (:func:`upgrade_saved_graph`, #3774),
+    keyed from the scan ``root`` the run's fresh records get theirs from, and
+    the paths read under the directory :func:`saved_paths_base` gives.
+
     Returns None when the file does not exist. Raises RuntimeError when it
     exists but cannot be parsed — callers must refuse to overwrite rather
     than silently replace a possibly-recoverable graph.
@@ -2848,6 +3528,7 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     data = _read_existing_graph_json(graph_path)
     if data is None:
         return None
+    upgrade_saved_graph(data, root, relative_to=saved_paths_base(graph_path, root))
     links_key = "links" if "links" in data else "edges"
     nodes = list(data.get("nodes", []))
     edges = list(data.get(links_key, []))
@@ -3004,15 +3685,14 @@ def merge_raw_extraction(
     overwrite it. No-op when ``graph_path`` does not exist.
     """
     graph_path = Path(graph_path)
-    loaded = _load_existing_graph(graph_path)
-    if loaded is None:
-        return new
-    existing_nodes, existing_edges, existing_hyperedges, _ = loaded
-
     _eff_root = (
         str(Path(root).resolve()) if root is not None
         else _infer_merge_root(graph_path)
     )
+    loaded = _load_existing_graph(graph_path, _eff_root)
+    if loaded is None:
+        return new
+    existing_nodes, existing_edges, existing_hyperedges, _ = loaded
 
     # Tier-scoped replace, mirroring build_merge (#2333/#2336, COEXIST, #3411): a
     # source re-extracted this run replaces only the tier(s) actually present
@@ -3145,7 +3825,19 @@ def build_merge(
     # build itself), so a one-shot iterator must be materialised first.
     new_chunks = list(new_chunks)
     graph_path = Path(graph_path if graph_path is not None else _default_graph_json())
-    _loaded = _load_existing_graph(graph_path)
+    # Effective root for relativizing absolute source_file / prune paths back to the
+    # stored relative source_file keys. When the caller passes root we use it;
+    # otherwise fall back to the graph's recorded scan root, so absolute
+    # prune_sources and new-chunk paths still match even when a caller omits root
+    # (#1571 — the skill's --update runbook calls build_merge without root, so
+    # absolute deleted-file paths never matched the relative node keys and their
+    # nodes survived as ghosts). build() keys fresh records' uids from it, so
+    # saved ones are upgraded from it too (D-t).
+    _eff_root = (
+        str(Path(root).resolve()) if root is not None
+        else _infer_merge_root(graph_path)
+    )
+    _loaded = _load_existing_graph(graph_path, _eff_root)
     if _loaded is not None:
         existing_nodes, existing_edges, existing_hyperedges, existing_directed = _loaded
         had_graph = True
@@ -3157,18 +3849,6 @@ def build_merge(
         had_graph = False
     if directed is None:
         directed = existing_directed if had_graph else False
-
-    # Effective root for relativizing absolute source_file / prune paths back to the
-    # stored relative source_file keys. When the caller passes root we use it;
-    # otherwise fall back to the graph's recorded scan root, so absolute
-    # prune_sources and new-chunk paths still match even when a caller omits root
-    # (#1571 — the skill's --update runbook calls build_merge without root, so
-    # absolute deleted-file paths never matched the relative node keys and their
-    # nodes survived as ghosts).
-    _eff_root = (
-        str(Path(root).resolve()) if root is not None
-        else _infer_merge_root(graph_path)
-    )
 
     # Re-extracted files REPLACE their prior contribution. Every source_file
     # present in new_chunks is dropped from the loaded base before merging, so a

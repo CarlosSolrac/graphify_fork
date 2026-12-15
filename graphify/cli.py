@@ -1088,7 +1088,7 @@ def _record_extract_cost(graphify_out: Path, input_tokens: int, output_tokens: i
         print(f"[graphify extract] warning: could not write {cost_path}: {exc}", file=sys.stderr)
 
 
-def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int:
+def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str], root: str) -> int:
     """Drop nodes/edges/hyperedges owned by ``stale_sources`` from graph.json
     in place. Returns the number of nodes removed.
 
@@ -1098,6 +1098,10 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
     newly-excluded file's nodes survive forever (#1909).
     ``stale_sources`` comes from :func:`_stale_graph_sources`, i.e. the
     graph's own ``source_file`` spellings, so exact string matching is enough.
+    A rewrite gives a node that predates uids its uid (``upgrade_saved_graph``),
+    keyed from the extract's scan ``root`` (D-t) with its paths under the
+    directory ``saved_paths_base`` gives (D-u), a graph with pre-#1504
+    short ids too; the extract that calls this notes the rebuild.
     """
     try:
         data = json.loads(graph_path.read_text(encoding="utf-8"))
@@ -1128,6 +1132,10 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         len(kept_hyper) == len(data.get("hyperedges", []))
     ):
         return 0
+    # The rewrite keeps every node with a uid (#3774): one that predates uids
+    # gets it here, keyed against the whole graph as it was built.
+    from graphify.build import saved_paths_base, upgrade_saved_graph
+    upgrade_saved_graph(data, root, relative_to=saved_paths_base(graph_path, root))
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
     if "hyperedges" in data:
@@ -3387,7 +3395,15 @@ def dispatch_command(cmd: str) -> None:
             )
         _raw = json.loads(graph_json.read_text(encoding="utf-8"))
         _directed = bool(_raw.get("directed", False))
-        G = build_from_json(_raw, directed=_directed)
+        # Nodes keep the uids they carry and get none (#3774): cluster-only
+        # knows no scan root to key one from, and the next extract or update
+        # gives them (D-t). A legacy short-ID graph is rewritten, with a
+        # rebuild note (D-s).
+        from graphify.build import legacy_id_note
+        _note = legacy_id_note(_raw.get("nodes", []), graph_json)
+        if _note:
+            print(f"[graphify cluster-only] note: {_note}", file=sys.stderr)
+        G = build_from_json(_raw, directed=_directed, uids=False)
         print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
         stages.mark("load")
         print("Re-clustering...")
@@ -3902,6 +3918,7 @@ def dispatch_command(cmd: str) -> None:
         _MERGE_MAX_NODES = 100_000
         import networkx as _nx
         from networkx.readwrite import json_graph as _jg
+        _legacy_notes: list[str] = []
         def _load_graph(p: str):
             path_obj = Path(p)
             try:
@@ -3916,6 +3933,14 @@ def dispatch_command(cmd: str) -> None:
             # A committed raw (--no-cluster) graph stores edges under "edges";
             # parse via the shared links/edges-normalizing loader (#2212).
             from graphify.paths import load_node_link_graph as _lnlg
+            # Nodes keep the uids they carry and get none (#3774): a merge
+            # driver gets git's temporary copies, so no scan root is known to
+            # give one from, and the next guarded load upgrades the merged
+            # graph (cx6_6). A legacy short-ID graph merges, with a note.
+            from graphify.build import legacy_id_note as _legacy_id_note
+            _note = _legacy_id_note(data.get("nodes", []), p)
+            if _note:
+                _legacy_notes.append(_note)
             return _lnlg(data), data
         try:
             G_cur, _ = _load_graph(_current_path)
@@ -3923,6 +3948,9 @@ def dispatch_command(cmd: str) -> None:
         except Exception as exc:
             print(f"[graphify merge-driver] error loading graphs: {exc}", file=sys.stderr)
             sys.exit(1)  # surface the conflict so git doesn't accept a corrupt merge
+        if _legacy_notes:
+            # one line for the merge, however many sides are legacy
+            print(f"[graphify merge-driver] note: {_legacy_notes[0]}", file=sys.stderr)
         merged = _nx.compose(G_cur, G_oth)
         if merged.number_of_nodes() > _MERGE_MAX_NODES:
             print(
@@ -3996,6 +4024,7 @@ def dispatch_command(cmd: str) -> None:
         from networkx.readwrite import json_graph as _jg
         from graphify.build import prefix_graph_for_global as _prefix, distinct_repo_tags as _repo_tags
         graphs = []
+        _noted_legacy = False
         for gp in graph_paths:
             if not gp.exists():
                 print(f"error: not found: {gp}", file=sys.stderr)
@@ -4022,6 +4051,16 @@ def dispatch_command(cmd: str) -> None:
                     for link in data.get("links", [])
                 ],
             )
+            # Each node keeps the uid it carries, and one that predates uids
+            # gets none (#3774): its own project's next guarded load gives it
+            # one, which a later merge carries; never a guess from this cwd or
+            # a prefixed id (cx6_5). A legacy short-ID graph merges, with one
+            # note for the command (D-s).
+            from graphify.build import legacy_id_note
+            _note = legacy_id_note(data.get("nodes", []), gp)
+            if _note and not _noted_legacy:
+                print(f"[graphify merge-graphs] note: {_note}", file=sys.stderr)
+                _noted_legacy = True
             try:
                 G = _jg.node_link_graph(data, edges="links")
             except TypeError:
@@ -4931,6 +4970,13 @@ def dispatch_command(cmd: str) -> None:
             excluded_files = list(detection.get("excluded_files", []))
             unchanged_total = sum(len(v) for v in detection.get("unchanged_files", {}).values())
             saved_graph = _read_graph_for_extraction(existing_graph_path)
+            # A legacy short-ID graph is merged into like any other, given uids
+            # on load (#3774); the run notes the rebuild once (D-s).
+            if saved_graph is not None and isinstance(saved_graph.get("nodes"), list):
+                from graphify.build import legacy_id_note
+                _note = legacy_id_note(saved_graph["nodes"], existing_graph_path, root=target)
+                if _note:
+                    print(f"[graphify extract] note: {_note}", file=sys.stderr)
             # #1909: derive the prune set from the existing graph itself, not
             # just the manifest. A file that became excluded without ever
             # being manifest-listed (every pre-#1897 graph is in this state)
@@ -6012,7 +6058,7 @@ def dispatch_command(cmd: str) -> None:
                 # This path never runs build_merge, so prune in place.
                 if graph_stale_sources:
                     _n_pruned = _prune_graph_json_sources(
-                        existing_graph_path, graph_stale_sources
+                        existing_graph_path, graph_stale_sources, str(Path(target).resolve())
                     )
                     if _n_pruned:
                         print(
@@ -6088,6 +6134,10 @@ def dispatch_command(cmd: str) -> None:
                         f for _flist in _manifest_files.values() for f in _flist
                     }
                     _cleared_semantic = _shrink[2]
+            # This raw dump never runs build(): give fresh records theirs here
+            # (#3774), as build() would; saved ones were upgraded on load.
+            from graphify.build import assign_uids as _assign_uids
+            _assign_uids(merged["nodes"], merged["edges"], str(Path(target).resolve()))
             merged["nodes"] = _dedupe_nodes(merged["nodes"])
             merged["edges"] = _dedupe_edges(merged["edges"])
             merged["multigraph"] = _has_parallel_links(
@@ -6297,9 +6347,13 @@ def dispatch_command(cmd: str) -> None:
         # force=True — EXCEPT:
         #   * extraction was incomplete (a pass crashed or a chunk came back
         #     empty). Fall back to the shrink guard unless --allow-partial.
-        #   * dedup merged nodes and the saved graph would shrink by more than
-        #     this run's deletions (#3774). Refuse the write before to_json unless
-        #     --allow-dedup-shrink. --allow-partial does not accept that shrink.
+        #   * entity dedup merged or dropped a node the saved graph holds: a uid
+        #     it removed has fewer nodes in the new graph than in the saved one
+        #     (a uid names an entity; two saved nodes may share one) (#3774). A node
+        #     extraction removed (a deleted file or symbol) still writes (#5975).
+        #     A saved graph without uids, legacy short-ID ones included, is given
+        #     them first (upgrade_saved_graph). Refuse the write before to_json unless
+        #     --allow-dedup-shrink. --allow-partial does not accept that removal.
         #
         # Both write paths are guarded for an incomplete extraction: the clustered
         # path here via to_json's #479 check, and the `--no-cluster` raw-dump path
@@ -6311,30 +6365,44 @@ def dispatch_command(cmd: str) -> None:
         # failure can therefore be refused here — recoverable by re-running or
         # passing --allow-partial (the good graph is preserved and the manifest
         # is not stamped, so the retry re-extracts).
-        from graphify.build import take_shrink_accounting as _take_shrink_accounting
-        _dedup_collapsed, _pruned_nodes = _take_shrink_accounting(G)
+        from graphify.build import (
+            dedup_lost_saved_ids as _dedup_lost_saved_ids,
+            saved_paths_base as _saved_paths_base,
+            take_shrink_accounting as _take_shrink_accounting,
+            upgrade_saved_graph as _upgrade_saved_graph,
+        )
+        _dedup_collapsed, _, _removed_uids = _take_shrink_accounting(G)
         _force_write = cli_allow_partial or not _extraction_incomplete
-        _dedup_shrink_counts: tuple[int, int] | None = None
+        _lost_ids: list[str] = []
         if (
             not _extraction_incomplete
             and not no_dedup
             and not cli_allow_dedup_shrink
             and _dedup_collapsed > 0
         ):
-            from graphify.export import existing_graph_node_count as _existing_graph_node_count
-            _existing_n = _existing_graph_node_count(graph_json_path)
-            _new_n = G.number_of_nodes()
-            if isinstance(_existing_n, int) and _new_n < _existing_n - _pruned_nodes:
-                _dedup_shrink_counts = (_existing_n, _new_n)
-        if _dedup_shrink_counts is not None:
+            # The whole saved graph: rationale and heading uids read its edges.
+            # None (nothing to protect) and MALFORMED_GRAPH compare nothing here,
+            # as before: the write below is to_json's to refuse or allow.
+            from graphify.export import existing_graph_data as _existing_graph_data
+            _saved = _existing_graph_data(graph_json_path)
+            if isinstance(_saved, dict):
+                _root = str(Path(target).resolve())
+                _upgrade_saved_graph(_saved, _root, relative_to=_saved_paths_base(graph_json_path, _root))
+                _lost_ids = _dedup_lost_saved_ids(
+                    _saved["nodes"], ((nid, attrs.get("uid")) for nid, attrs in G.nodes(data=True)),
+                    _removed_uids,
+                )
+            del _saved
+        if _lost_ids:
             # Refuse before to_json. to_json's own refusal tells the caller to
             # pass force=True, which is not this flag (#3774).
-            _old_n, _new_n = _dedup_shrink_counts
+            _shown = ", ".join(_lost_ids[:20])
+            if len(_lost_ids) > 20:
+                _shown += f", and {len(_lost_ids) - 20} more"
             print(
-                f"[graphify extract] error: dedup merged {_dedup_collapsed} "
-                f"node(s); writing would shrink the graph from {_old_n} nodes "
-                f"to {_new_n} nodes. Refusing to overwrite {graph_json_path}. "
-                "Pass --allow-dedup-shrink to write the smaller graph.",
+                f"[graphify extract] error: dedup merged or dropped {len(_lost_ids)} "
+                f"saved node(s): {_shown}. Refusing to overwrite {graph_json_path}. "
+                "Pass --allow-dedup-shrink to write the graph without them.",
                 file=sys.stderr,
             )
             sys.exit(1)
