@@ -3927,7 +3927,7 @@ def test_reconcile_parses_existing_graph_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", counting_read_text)
     out = corpus / "graphify-out"
-    _, existing = _reconcile_existing_graph(
+    _, existing, _ = _reconcile_existing_graph(
         graph_path,
         {"nodes": [], "edges": []},
         out=out,
@@ -6180,7 +6180,7 @@ def test_sourceless_ast_collision_keeps_semantic_tier(tmp_path):
         "id": "memory", "_origin": "ast", "label": "Memory",
         "file_type": "code", "source_file": "", "source_location": "",
     }], "edges": [], "hyperedges": []}
-    result, _ = _reconcile_existing_graph(
+    result, _, _ = _reconcile_existing_graph(
         graph, fresh, out=out, project_root=tmp_path, watch_root=tmp_path,
         code_files=[], extract_targets=[], full_rebuild=True,
         deleted_paths=set(), deleted_source_identities=set(),
@@ -6225,7 +6225,7 @@ def test_multiple_ast_records_colliding_with_reviewed_semantic_id(
         {"source": "shared_registry", "target": "ast_target",
          "source_file": str(a), "_origin": "ast"},
     ]
-    result, _ = _reconcile_existing_graph(
+    result, _, _ = _reconcile_existing_graph(
         graph, {"nodes": records, "edges": edges, "hyperedges": []},
         out=out, project_root=tmp_path, watch_root=tmp_path,
         code_files=[a, b], extract_targets=[a, b],
