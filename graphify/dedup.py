@@ -1141,6 +1141,7 @@ def deduplicate_entities(
     hyperedges: "list[dict] | None" = None,
     protected_ids: "set[str] | None" = None,
     remap_out: "dict[str, str] | None" = None,
+    removed_out: "list[dict] | None" = None,
 ) -> tuple[list[dict], list[dict]]:
     """Deduplicate near-identical entities in a knowledge graph.
 
@@ -1151,6 +1152,10 @@ def deduplicate_entities(
         remap_out: if given, filled with ``{merged-away id: surviving id}`` for
             every node this call dropped. Lets a caller tell a node that was
             folded into a twin from one that was lost (#4940).
+        removed_out: if given, appended with every node record this call
+            removed, as it saw it (with its ``uid``, if set): those
+            merged into a survivor, which ``remap_out`` lists by id, and those
+            an id collision dropped, which it does not (#3774).
         dedup_llm_backend: if set, use LLM to resolve ambiguous pairs
         root: scan root; ID-collision ranking judges source paths relative to
             it so path form and checkout location cannot flip the survivor (#2532)
@@ -1235,6 +1240,8 @@ def deduplicate_entities(
 
     for nid, losers in dropped.items():
         _report_id_collision(nid, seen_ids[nid], losers)
+        if removed_out is not None:
+            removed_out.extend(losers)
 
     unique_nodes = list(seen_ids.values())
 
@@ -1583,6 +1590,8 @@ def deduplicate_entities(
         for member in members:
             if member != winner_id:
                 remap[member] = winner_id
+                if removed_out is not None and member in nodes_by_id:
+                    removed_out.append(nodes_by_id[member][1])
 
     # ── apply remap ───────────────────────────────────────────────────────────
     if not remap:
@@ -1642,11 +1651,14 @@ def deduplicate_entities(
     return deduped_nodes, deduped_edges
 
 
-# Keys every node carries (or that describe placement rather than content).
+# Keys every node carries (or that describe placement rather than content),
+# and identity bookkeeping: the ``uid`` and the ``pre_salt_id`` a collision
+# rename keeps (#3774), which some records carry and others do not.
 # They say nothing about which duplicate is the better-established record, so
 # the richness score below ignores them.
 _RICHNESS_IGNORED_KEYS = frozenset({
     "id", "label", "norm_label", "file_type", "source_file", "source_location",
+    "pre_salt_id", "uid",
 })
 
 

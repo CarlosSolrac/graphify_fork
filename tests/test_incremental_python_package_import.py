@@ -1383,7 +1383,7 @@ def test_reconcile_marks_only_when_stored_and_fresh_records_hold(tmp_path: Path,
     }), encoding="utf-8")
     targets = code_files if full_rebuild else [tmp_path / "app.py"] if fresh["nodes"] else []
 
-    result, _ = _reconcile_existing_graph(
+    result, _, _ = _reconcile_existing_graph(
         graph, fresh, out=out, project_root=tmp_path, watch_root=tmp_path,
         code_files=code_files, extract_targets=targets, full_rebuild=full_rebuild,
         deleted_paths=set(), deleted_source_identities=set(),
@@ -1415,7 +1415,7 @@ def test_reconcile_after_rebuilding_all_code_drops_stale_stubs(
     }), encoding="utf-8")
     fresh = _chunk([_ast_fn("app_main", "app.py"), _ast_fn("lib_f", "lib.py")], marked=True)
 
-    result, _ = _reconcile_existing_graph(
+    result, _, _ = _reconcile_existing_graph(
         graph, fresh, out=out, project_root=tmp_path, watch_root=tmp_path,
         code_files=code_files, extract_targets=code_files, full_rebuild=False,
         code_rebuilt_in_full=code_rebuilt_in_full,
@@ -1448,7 +1448,7 @@ def test_reconcile_after_rebuilding_all_code_keeps_stubs_semantic_links_name(tmp
     }), encoding="utf-8")
     fresh = _chunk([_ast_fn("app_main", "app.py"), _ast_fn("lib_f", "lib.py")], marked=True)
 
-    result, _ = _reconcile_existing_graph(
+    result, _, _ = _reconcile_existing_graph(
         graph, fresh, out=out, project_root=tmp_path, watch_root=tmp_path,
         code_files=code_files, extract_targets=code_files, full_rebuild=False,
         code_rebuilt_in_full=True, deleted_paths=set(), deleted_source_identities=set(),

@@ -52,7 +52,7 @@ def test_reconcile_prunes_node_edge_and_hyperedge_owned_by_linked_copy(tmp_path,
     out.mkdir()
     graph = out / "graph.json"
     graph.write_text(json.dumps(old), encoding="utf-8")
-    result, _ = _reconcile_existing_graph(graph, {"nodes": nodes, "edges": [], "hyperedges": []},
+    result, _, _ = _reconcile_existing_graph(graph, {"nodes": nodes, "edges": [], "hyperedges": []},
         out=out, project_root=tmp_path, watch_root=tmp_path,
         code_files=[source], extract_targets=[source], full_rebuild=True,
         deleted_paths=set(), deleted_source_identities=set(),

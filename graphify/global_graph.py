@@ -129,6 +129,14 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
         data = dict(data, links=data["edges"])
     from graphify.paths import restore_arc_direction
     data = restore_arc_direction(data)
+    # Each node keeps the uid it carries, and one that predates uids gets
+    # none (#3774): its own project's next guarded load gives it one, which a
+    # later add carries; never a guess from this cwd or a prefixed id (cx6_5,
+    # cx6_7). A legacy short-ID graph is added, with a rebuild note (D-s).
+    from graphify.build import legacy_id_note
+    _note = legacy_id_note(data.get("nodes", []), source_path)
+    if _note:
+        print(f"[graphify global] note: {_note}", file=sys.stderr)
     try:
         src_G = _jg.node_link_graph(data, edges="links")
     except TypeError:
