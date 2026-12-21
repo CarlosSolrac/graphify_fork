@@ -729,7 +729,9 @@ def _go_package_partners(
     ``a.go`` changes:
 
     * ``a.go`` is added, or edited to declare ``Base``: ``b.go`` stays on the
-      bare ``base`` placeholder it got while nothing declared the type.
+      ``base`` placeholder it got while nothing declared the type. When
+      several files use ``Base``, each has its own placeholder with a
+      path-salted id (``b_go_base``) and ``base`` as its ``pre_salt_id``.
     * ``a.go`` is deleted, or edited to drop ``Base``: ``b.go``'s edge to
       ``proj_base`` goes with the node, where a full build keeps the
       placeholder.
@@ -777,8 +779,9 @@ def _go_package_partners(
             continue
         source = identity(str(node.get("source_file"))) if node.get("source_file") else None
         if not source:
-            if nid in declared_ids:
-                placeholders.add(nid)
+            pre_salt = node.get("pre_salt_id")
+            if nid in declared_ids or (isinstance(pre_salt, str) and pre_salt in declared_ids):
+                placeholders.add(nid)  # the stored id: edges end on it
             continue
         if source in gone:
             dropped.add(nid)

@@ -73,6 +73,7 @@ def _apply(root: Path, files: "dict[str, str | None]") -> None:
 _GO_MOD = "module ex\n\ngo 1.21\n"
 _BASE = "package ex\n\ntype Base struct{}\n\nfunc (Base) Hello() int { return 1 }\n"
 _EMBED = "package ex\n\ntype Child struct {\n\tBase\n}\n"
+_EMBED_TOO = _EMBED.replace("Child", "Sibling")
 _FIELD = "package ex\n\ntype Holder struct {\n\tb Base\n}\n"
 _PARAM = "package ex\n\nfunc use(x Base) int { return 1 }\n"
 _OTHER = "package ex\n\nfunc f() {}\n"
@@ -84,6 +85,10 @@ _CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
     "add-declaring-file-type-group": (
         {"go.mod": _GO_MOD, "b.go": _EMBED},
         {"a.go": "package ex\n\ntype (\n\tBase struct{}\n\tOther int\n)\n"},
+    ),
+    # Two users of one undeclared type: their placeholders get path-salted ids.
+    "add-declaring-file-two-users": (
+        {"go.mod": _GO_MOD, "b.go": _EMBED, "c.go": _EMBED_TOO}, {"a.go": _BASE},
     ),
     "add-in-subpackage": ({"go.mod": _GO_MOD, "p/b.go": _EMBED.replace("package ex", "package p")},
                           {"p/a.go": "package p\n\ntype Base struct{}\n"}),
@@ -119,6 +124,27 @@ def test_go_same_package_refs_match_a_full_build(tmp_path: Path, case: str, comm
 
     full = tmp_path / "full" / "ex"
     _apply(full, {rel: text for rel, text in {**before, **change}.items() if text is not None})
+    _run(full, command)
+
+    inc_nodes, inc_edges = _shape(incremental, command)
+    full_nodes, full_edges = _shape(full, command)
+    assert inc_edges == full_edges, (
+        f"only incremental: {sorted(inc_edges - full_edges)}; "
+        f"only full build: {sorted(full_edges - inc_edges)}"
+    )
+    assert inc_nodes == full_nodes
+
+
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_type_declared_after_its_users_arrive_one_by_one(tmp_path: Path, command: str) -> None:
+    steps = [{"go.mod": _GO_MOD, "b.go": _EMBED}, {"c.go": _EMBED_TOO}, {"a.go": _BASE}]
+
+    incremental = tmp_path / "incremental" / "ex"
+    full = tmp_path / "full" / "ex"
+    for files in steps:
+        _apply(incremental, files)
+        _run(incremental, command)
+        _apply(full, files)
     _run(full, command)
 
     inc_nodes, inc_edges = _shape(incremental, command)
@@ -180,6 +206,27 @@ def test_other_directory_and_non_go_files_are_not_widened(tmp_path: Path) -> Non
         "links": [dict(_STORED["links"][0], source_file="q/b.go")],
     }
     assert _partners(tmp_path, files, stored, ["a.go"]) == []
+
+
+@pytest.mark.parametrize(("pre_salt_id", "expected"), [
+    ("base", ["b.go"]),
+    ("other", []),
+    # Graph data is untrusted: an unhashable value must not crash the lookup.
+    (["base"], []),
+    (7, []),
+])
+def test_salted_placeholder_is_matched_by_its_pre_salt_id(
+    tmp_path: Path, pre_salt_id: object, expected: "list[str]",
+) -> None:
+    stored = {
+        "nodes": [
+            {"id": "proj_child", "label": "Child", "source_file": "b.go"},
+            {"id": "b_go_base", "label": "Base", "source_file": "", "pre_salt_id": pre_salt_id},
+        ],
+        "links": [dict(_STORED["links"][0], target="b_go_base")],
+    }
+    files = {"a.go": _BASE, "b.go": _EMBED}
+    assert _partners(tmp_path, files, stored, ["a.go"]) == expected
 
 
 @pytest.mark.parametrize(("source", "expected"), [
