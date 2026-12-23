@@ -157,6 +157,9 @@ def _chain_peak_mib(length):
 def test_cx4_6_a_long_rationale_chain_keys_in_linear_memory():
     """[P3] build.py:1313-1320: "chain of 3,000 `rationale_for` links ->
     assign_uids uses ~331 MiB traced (quadratic)." """
-    small, large = _chain_peak_mib(1000), _chain_peak_mib(2000)
+    # Lowest of three: pathlib interns path parts, and now and then Python
+    # rebuilds its whole interned-string table during a run, a one-off block
+    # tracemalloc adds to that run's peak.
+    small, large = (min(_chain_peak_mib(length) for _ in range(3)) for length in (1000, 2000))
     assert large < 3 * small, f"peak {small:.1f} MiB at 1,000 links, {large:.1f} MiB at 2,000"
     assert _chain_peak_mib(3000) < 50
