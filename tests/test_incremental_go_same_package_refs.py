@@ -159,7 +159,7 @@ def test_go_same_package_refs_match_a_full_build(tmp_path: Path, case: str, comm
 
 @pytest.mark.parametrize("command", sorted(_COMMANDS))
 def test_type_declared_after_its_users_arrive_one_by_one(tmp_path: Path, command: str) -> None:
-    steps = [{"go.mod": _GO_MOD, "b.go": _EMBED}, {"c.go": _EMBED_TOO}, {"a.go": _BASE}]
+    steps: "list[dict[str, str | None]]" = [{"go.mod": _GO_MOD, "b.go": _EMBED}, {"c.go": _EMBED_TOO}, {"a.go": _BASE}]
 
     incremental = tmp_path / "incremental" / "ex"
     full = tmp_path / "full" / "ex"
