@@ -42,10 +42,15 @@ Workaround: run a full build after an edit like the ones above.
 
 `test_cx4_6_a_long_rationale_chain_keys_in_linear_memory` (`tests/test_uid_review4.py`) requires the
 memory peak at 2,000 links to stay under 3 times the peak at 1,000. Run 150 times in one process, it
-goes over that limit 7 times. The peak at 3,000 links stays near 5 MiB, far below the test's limit of
-50, so the ratio check is the unstable part. The cause of the jumps is not known.
+goes over that limit 7 times.
 
-Workaround: rerun the failed CI job.
+The extra memory is not graphify's. `_prune_identity` (`graphify/build.py`) parses a path with `pathlib`,
+which interns each path part. Now and then that makes Python rebuild its process-wide table of interned
+strings, and `tracemalloc` counts the new table. The table's size depends on what else the process has
+loaded, not on the chain: 1.8 MiB when the test runs alone, and 7.3 MiB fits the CI failure (9.4 MiB
+against a normal 2.0). The chain itself still takes linear memory: 0.9, 2.0 and about 3 MiB.
+
+Workaround: rerun the failed CI job. Likely fix: compare the lowest of several peaks at each length.
 
 ## 4. Go: slow when many names are removed from a large graph
 
