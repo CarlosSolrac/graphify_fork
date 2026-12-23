@@ -641,14 +641,28 @@ _GO_SKIP_RE = re.compile(
 # A Go identifier starts with a Unicode letter or `_` (not a digit).
 _GO_TOKEN_RE = re.compile(r"[^\W\d]\w*|[{}()\[\];\n]")
 _GO_LABEL_RE = re.compile(r"^\.?([^\W\d]\w*)")
+_GO_SELECTOR_RE = re.compile(r"\.\s*([^\W\d]\w*)")
 
 
-def _go_declared_names(path: str) -> "set[str]":
-    """Top-level names a Go file declares that its package can use unimported.
+def _go_selected_names(path: Path) -> "set[str]":
+    """Names a Go file selects (`x.M`), the only way it can use a method."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    return set(_GO_SELECTOR_RE.findall(_GO_SKIP_RE.sub(" ", text)))
+
+
+def _go_declared_names(path: str, bare: bool = False) -> "set[str]":
+    """Top-level names a Go file declares in its package.
 
     `type T`, each spec of a `type ( ... )` group, `func F` and `func (r R) M`,
     at any indentation. Struct fields and interface methods (inside braces),
     and anything in a comment or literal, are not declarations.
+
+    With ``bare``, only names an unqualified reference can resolve to: a method
+    gives its receiver type `R` (extraction makes a node for it even when no
+    scanned file declares it) instead of `M`.
     """
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -696,11 +710,21 @@ def _go_declared_names(path: str) -> "set[str]":
                 continue
             if tok == "func" and j < len(tokens) and tokens[j] == "(":
                 depth = 0  # skip the receiver `(r *R)`
+                receiver = ""  # the last name before any type arguments
+                generic = False
                 while j < len(tokens):
                     depth += {"(": 1, ")": -1}.get(tokens[j], 0)
+                    generic = generic or tokens[j] == "["
+                    if not generic and tokens[j] not in "{}()[];\n":
+                        receiver = tokens[j]
                     j += 1
                     if depth == 0:
                         break
+                if bare:
+                    if receiver:
+                        names.add(receiver)
+                    i = j
+                    continue
             if j < len(tokens) and tokens[j] not in "{}()[];\n":
                 names.add(tokens[j])
             i = j
@@ -737,10 +761,13 @@ def _go_package_partners(
       placeholder.
 
     A sibling in a changed file's directory is re-extracted only when one of
-    its AST edges ends on a placeholder that a changed file now declares, or
-    on a node of a changed or deleted file whose name that file no longer
-    declares. Moving ``Base`` between two files keeps its id and widens
-    nothing.
+    its AST edges ends on a placeholder that a changed file now declares as a
+    type or function (or uses as a method receiver), or on a node of a changed
+    or deleted file whose name (a method's too) that file no longer declares.
+    A method never satisfies a placeholder; one of the same name
+    (``func (h Holder) Base()``) re-extracts the sibling only if it also
+    selects that name (``h.Base()``), a call the new method may resolve.
+    Moving ``Base`` between two files keeps its id and widens nothing.
     """
     from graphify.build import _is_ast_tier
     from graphify.ids import make_id
@@ -768,10 +795,13 @@ def _go_package_partners(
         return []
 
     declared: dict[str, set[str]] = {key: _go_declared_names(key) for key in have}
-    declared_ids = {make_id(name) for names in declared.values() for name in names}
+    declared_ids = {make_id(name) for key in have for name in _go_declared_names(key, bare=True)}
     declared_ids.discard("")
+    method_ids = {make_id(name) for names in declared.values() for name in names} - declared_ids
+    method_ids.discard("")
 
     placeholders: set[str] = set()
+    method_named: dict[str, str] = {}  # placeholder -> the method id it is spelled like
     dropped: set[str] = set()
     for node in stored_nodes:
         nid = node.get("id")
@@ -780,8 +810,11 @@ def _go_package_partners(
         source = identity(str(node.get("source_file"))) if node.get("source_file") else None
         if not source:
             pre_salt = node.get("pre_salt_id")
-            if nid in declared_ids or (isinstance(pre_salt, str) and pre_salt in declared_ids):
+            bare_ids = {nid, pre_salt} if isinstance(pre_salt, str) else {nid}
+            if bare_ids & declared_ids:
                 placeholders.add(nid)  # the stored id: edges end on it
+            elif bare_ids & method_ids:
+                method_named[nid] = min(bare_ids & method_ids)
             continue
         if source in gone:
             dropped.add(nid)
@@ -792,16 +825,25 @@ def _go_package_partners(
             match = _GO_LABEL_RE.match(label)
             if match and match.group(1) not in declared[source]:
                 dropped.add(nid)
-    if not placeholders and not dropped:
+    if not placeholders and not dropped and not method_named:
         return []
 
     partners: set[str] = set()
+    selected: dict[str, set[str]] = {}
     for edge in stored_edges:
-        if not _is_ast_tier(edge) or edge.get("target") not in placeholders | dropped:
+        target = edge.get("target")
+        method_id = method_named.get(target) if isinstance(target, str) else None
+        if not _is_ast_tier(edge) or (method_id is None and target not in placeholders | dropped):
             continue
         owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
-        if owner in corpus:
-            partners.add(owner)
+        if owner not in corpus:
+            continue
+        if method_id is not None:
+            if owner not in selected:
+                selected[owner] = {make_id(name) for name in _go_selected_names(corpus[owner])}
+            if method_id not in selected[owner]:
+                continue
+        partners.add(owner)
     return [corpus[key] for key in sorted(partners)]
 
 

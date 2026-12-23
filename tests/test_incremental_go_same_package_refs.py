@@ -77,6 +77,9 @@ _EMBED_TOO = _EMBED.replace("Child", "Sibling")
 _FIELD = "package ex\n\ntype Holder struct {\n\tb Base\n}\n"
 _PARAM = "package ex\n\nfunc use(x Base) int { return 1 }\n"
 _OTHER = "package ex\n\nfunc f() {}\n"
+_HOLDER = "package ex\n\ntype Holder struct{}\n"
+_HOLDER_METHOD = "\nfunc (Holder) Base() int { return 2 }\n"
+_CALLS_METHOD = "package ex\n\nfunc use(h Holder, x Base) int { return h.Base() }\n"
 
 _CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
     "add-declaring-file-embed": ({"go.mod": _GO_MOD, "b.go": _EMBED}, {"a.go": _BASE}),
@@ -104,6 +107,25 @@ _CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
     "add-unicode-type": (
         {"go.mod": _GO_MOD, "b.go": "package ex\n\ntype Child struct {\n\t\u00c4rger\n}\n"},
         {"a.go": "package ex\n\ntype \u00c4rger struct{}\n"},
+    ),
+    # The method does not satisfy the undeclared type `Base`, but the unchanged
+    # users call it, and only re-extracting them draws the call edge.
+    "edit-adds-method-named-like-a-placeholder": (
+        {"go.mod": _GO_MOD, "a.go": _HOLDER, "b.go": _CALLS_METHOD, "c.go": _CALLS_METHOD.replace("use", "use2")},
+        {"a.go": _HOLDER + _HOLDER_METHOD},
+    ),
+    # A method mints its receiver's type even when no scanned file declares it.
+    "edit-adds-method-on-an-undeclared-type": (
+        {
+            "go.mod": _GO_MOD, "a.go": _OTHER,
+            "b.go": "package ex\n\nfunc use(h Holder, x Base) {}\n",
+            "c.go": "package ex\n\nfunc use2(h Holder, x Base) {}\n",
+        },
+        {"a.go": _OTHER + _HOLDER_METHOD},
+    ),
+    "edit-drops-method": (
+        {"go.mod": _GO_MOD, "a.go": _HOLDER + _HOLDER_METHOD, "b.go": _CALLS_METHOD},
+        {"a.go": _HOLDER},
     ),
     "move-type-between-files": ({"go.mod": _GO_MOD, "a.go": _BASE, "c.go": _OTHER, "b.go": _EMBED},
                                 {"a.go": None, "c.go": _OTHER + "\n" + _BASE.split("\n", 2)[2]}),
@@ -252,6 +274,32 @@ def test_go_declared_names(tmp_path: Path, source: str, expected: "set[str]") ->
     assert _go_declared_names(str(path)) == expected
 
 
+@pytest.mark.parametrize(("source", "expected"), [
+    ("type Base struct{}\n\nfunc (b *Base) Hello() int { return 1 }\nfunc F() {}\n", {"Base", "F"}),
+    ("func (Base) Hello() {}\n", {"Base"}),
+    ("func (b *Box[K, V]) Hello() {}\n", {"Box"}),
+    # Not valid Go: no receiver type to name.
+    ("func () Hello() {}\n", set()),
+    # Cut off inside the receiver: the name read so far still counts.
+    ("func (b *Base", {"Base"}),
+])
+def test_go_names_a_bare_reference_can_resolve_to(tmp_path: Path, source: str, expected: "set[str]") -> None:
+    from graphify.watch import _go_declared_names
+
+    path = tmp_path / "a.go"
+    path.write_text("package ex\n\n" + source, encoding="utf-8")
+    assert _go_declared_names(str(path), bare=True) == expected
+
+
+def test_go_selected_names(tmp_path: Path) -> None:
+    from graphify.watch import _go_selected_names
+
+    path = tmp_path / "a.go"
+    path.write_text("package ex\n\nvar a = h.Base() + h.\n\tNext() // h.No()\nvar s = \"h.Str\"\n", encoding="utf-8")
+    assert _go_selected_names(path) == {"Base", "Next"}
+    assert _go_selected_names(tmp_path / "gone.go") == set()
+
+
 def test_file_node_does_not_count_as_a_dropped_declaration(tmp_path: Path) -> None:
     stored = {
         "nodes": [*_STORED["nodes"], {"id": "a", "label": "a.go", "source_file": "a.go"}],
@@ -276,3 +324,50 @@ def test_unchanged_importer_in_the_run_is_not_a_changed_file(tmp_path: Path) -> 
         set(), already=[tmp_path / "a.go", tmp_path / "c.go"],
     )
     assert found == []
+
+
+@pytest.mark.parametrize("placeholder", [
+    {"id": "base", "label": "Base", "source_file": ""},
+    {"id": "b_go_base", "label": "Base", "source_file": "", "pre_salt_id": "base"},
+])
+@pytest.mark.parametrize(("declared", "user", "expected"), [
+    # A method never satisfies a bare type or function name.
+    (_HOLDER + _HOLDER_METHOD, _EMBED, []),
+    (_HOLDER + _HOLDER_METHOD, _EMBED + "\n// h.Base()\n", []),
+    (_HOLDER + _HOLDER_METHOD + "\ntype Base struct{}\n", _EMBED, ["b.go"]),
+    # The user selects the method, so its call may resolve now.
+    (_HOLDER + _HOLDER_METHOD, _CALLS_METHOD, ["b.go"]),
+])
+def test_method_name_matches_a_placeholder_only_when_selected(
+    tmp_path: Path, placeholder: "dict[str, str]", declared: str, user: str, expected: "list[str]",
+) -> None:
+    stored = {
+        "nodes": [{"id": "proj_child", "label": "Child", "source_file": "b.go"}, placeholder],
+        "links": [dict(_STORED["links"][0], target=placeholder["id"])],
+    }
+    assert _partners(tmp_path, {"a.go": declared, "b.go": user}, stored, ["a.go"]) == expected
+
+
+def test_edit_that_drops_a_method_widens_to_its_users(tmp_path: Path) -> None:
+    stored = {
+        "nodes": [
+            {"id": "proj_holder", "label": "Holder", "source_file": "a.go"},
+            {"id": "proj_holder_base", "label": ".Base()", "source_file": "a.go"},
+        ],
+        "links": [{"source": "b_use", "target": "proj_holder_base", "relation": "calls",
+                   "confidence": "EXTRACTED", "source_file": "b.go", "_origin": "ast"}],
+    }
+    files = {"a.go": _HOLDER + _HOLDER_METHOD, "b.go": _CALLS_METHOD}
+    assert _partners(tmp_path, files, stored, ["a.go"]) == []
+    assert _partners(tmp_path, {**files, "a.go": _HOLDER}, stored, ["a.go"]) == ["b.go"]
+
+
+def test_method_users_are_found_among_the_package_files_only(tmp_path: Path) -> None:
+    # b.go holds two edges to the placeholder; q/c.go is another package.
+    edge = dict(_STORED["links"][0], target="base")
+    stored = {
+        "nodes": [{"id": "base", "label": "Base", "source_file": ""}],
+        "links": [edge, dict(edge, relation="references"), dict(edge, source_file="q/c.go")],
+    }
+    files = {"a.go": _HOLDER + _HOLDER_METHOD, "b.go": _CALLS_METHOD, "q/c.go": _CALLS_METHOD}
+    assert _partners(tmp_path, files, stored, ["a.go"]) == ["b.go"]
